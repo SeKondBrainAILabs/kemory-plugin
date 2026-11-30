@@ -100,6 +100,7 @@ fi
 from_env=0
 [ -n "${KEMORY_API_KEY:-}" ] && from_env=1
 [ -n "${KEMORY_TOKEN:-}" ] && from_env=1
+[ -n "$(kemory_plugin_api_key)" ] && from_env=1
 
 if [ "$from_env" -eq 0 ] && command -v kemory >/dev/null 2>&1; then
   exec kemory mcp serve

@@ -82,6 +82,19 @@ kemory_retarget_url() {
   esac
 }
 
+# The API key the user gave in the plugin's `api_key` userConfig option, which
+# Claude Code keeps in the system credential store. It reaches hooks as
+# CLAUDE_PLUGIN_OPTION_API_KEY, and mcp.sh through the env block in .mcp.json.
+# Unset, Claude Code passes an empty string. A host that does not substitute
+# ${user_config.*} passes the placeholder through, so that text counts as unset.
+kemory_plugin_api_key() {
+  # shellcheck disable=SC2016  # the literal text "${", not an expansion
+  case "${CLAUDE_PLUGIN_OPTION_API_KEY:-}" in
+    ''|'${'*) return 0 ;;
+  esac
+  printf '%s' "$CLAUDE_PLUGIN_OPTION_API_KEY"
+}
+
 kemory_resolve_auth() {
   local creds url token api_key org
   url="" ; token="" ; api_key="" ; org=""
@@ -92,6 +105,9 @@ kemory_resolve_auth() {
     url="${KEMORY_URL:-$KEMORY_DEFAULT_URL}"
   elif [ -n "${KEMORY_TOKEN:-}" ]; then
     token="$KEMORY_TOKEN"
+    url="${KEMORY_URL:-$KEMORY_DEFAULT_URL}"
+  elif [ -n "$(kemory_plugin_api_key)" ]; then
+    api_key="$(kemory_plugin_api_key)"
     url="${KEMORY_URL:-$KEMORY_DEFAULT_URL}"
   else
     creds="$HOME/.kemory/credentials-${KEMORY_ENV:-prod}"
