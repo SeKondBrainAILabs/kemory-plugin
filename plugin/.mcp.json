@@ -3,7 +3,9 @@
     "kemory": {
       "command": "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.sh",
       "args": [],
-      "env": {}
+      "env": {
+        "CLAUDE_PLUGIN_OPTION_API_KEY": "${user_config.api_key}"
+      }
     }
   }
 }

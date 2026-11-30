@@ -32,7 +32,9 @@ What is checked:
   * no `type`/`url` — an http entry cannot resolve a credential at launch
   * NO credential anywhere in the entry: no headers block, no `KEMORY_API_KEY`
     reference, no literal key. A reference reintroduces the 401/OAuth failure;
-    a literal would be a committed secret
+    a literal would be a committed secret. The one exception is the env entry
+    `CLAUDE_PLUGIN_OPTION_API_KEY: ${user_config.api_key}`, the user's own
+    optional plugin setting handed to mcp.sh, which still resolves through lib.sh
   * `mcp.sh` sources `lib.sh` and calls `kemory_resolve_auth` — the point of
     the launcher is that the tools authenticate exactly like the hooks, and a
     launcher that resolved its own way would drift

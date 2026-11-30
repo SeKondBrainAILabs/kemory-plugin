@@ -213,9 +213,11 @@ class McpRecorder(http.server.BaseHTTPRequestHandler):
 
 
 def clean_env(drop_entrypoint=False):
-    """A copy of os.environ without KEMORY_* (and CLAUDE_CODE_ENTRYPOINT on request)."""
+    """A copy of os.environ without KEMORY_* or the plugin's own userConfig
+    options (and CLAUDE_CODE_ENTRYPOINT on request)."""
     return {k: v for k, v in os.environ.items()
             if not k.startswith("KEMORY_")
+            and not k.startswith("CLAUDE_PLUGIN_OPTION_")
             and not (drop_entrypoint and k == "CLAUDE_CODE_ENTRYPOINT")}
 
 
@@ -2676,6 +2678,31 @@ class CredentialTest(LocalServerTest):
                          "fresh-token", "the refresh must be written back")
         self.assertIn("expired=0", out)
 
+    def test_plugin_option_api_key_is_used_before_the_credentials_file(self):
+        # Claude's plugin directory wants the key from a sensitive userConfig
+        # option rather than from a file on the user's machine.
+        self.write_creds(expires_at=time.time() + 3600)
+        out = self.resolve(CLAUDE_PLUGIN_OPTION_API_KEY="opt-key").stdout
+        self.assertIn("X-API-Key: opt-key", out)
+
+    def test_plugin_option_api_key_without_a_credentials_file(self):
+        out = self.resolve(CLAUDE_PLUGIN_OPTION_API_KEY="opt-key").stdout
+        self.assertIn("X-API-Key: opt-key", out)
+
+    def test_environment_credential_wins_over_the_plugin_option(self):
+        out = self.resolve(CLAUDE_PLUGIN_OPTION_API_KEY="opt-key",
+                           KEMORY_API_KEY="env-key").stdout
+        self.assertIn("X-API-Key: env-key", out)
+
+    def test_blank_or_unsubstituted_plugin_option_falls_back_to_the_file(self):
+        # Claude Code passes an unset option as ""; a host that does not
+        # substitute ${user_config.*} passes the placeholder text through.
+        self.write_creds(expires_at=time.time() + 3600, access_token="file-token")
+        for value in ("", "${user_config.api_key}"):
+            out = self.resolve(CLAUDE_PLUGIN_OPTION_API_KEY=value).stdout
+            self.assertIn("Bearer file-token", out, value)
+            self.assertNotIn("X-API-Key", out, value)
+
     def test_resolve_does_not_import_modules_from_the_working_directory(self):
         # `python3 -c` and `python3 -` put the current directory first on
         # sys.path, so a json.py in a project root ran inside the program that
@@ -3046,7 +3073,7 @@ class CredentialTest(LocalServerTest):
     def test_status_with_no_credential_says_how_to_sign_in(self):
         out = self.status()
         self.assertIn("no credential the hooks can use — every hook is inert", out)
-        self.assertIn("run /kemory:login (browser sign-in), or set KEMORY_API_KEY", out)
+        self.assertIn("run /kemory:login (browser sign-in), set KEMORY_API_KEY, or add an API key", out)
         self.assertNotIn("which the hooks cannot read", out)
 
     def test_status_names_an_api_key_that_only_the_mcp_config_holds(self):
