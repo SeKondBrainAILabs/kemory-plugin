@@ -52,7 +52,8 @@ else
     info "found an API key in $mcp_key, which the hooks cannot read"
     info "export that same key as KEMORY_API_KEY to turn the hooks on"
   else
-    info "run /kemory:login (browser sign-in), or set KEMORY_API_KEY"
+    info "run /kemory:login (browser sign-in), set KEMORY_API_KEY, or add an API key"
+    info "in the plugin's settings (/plugin, then kemory, then Configure)"
   fi
 fi
 
@@ -176,9 +177,9 @@ if [ -n "$grok_disabled" ]; then
 fi
 
 if [ -n "${KEMORY_BASE_URL:-}" ]; then
-  if [ -n "${KEMORY_API_KEY:-}" ] || [ -n "${KEMORY_TOKEN:-}" ]; then
+  if [ -n "${KEMORY_API_KEY:-}" ] || [ -n "${KEMORY_TOKEN:-}" ] || [ -n "$(kemory_plugin_api_key)" ]; then
     if command -v python3 >/dev/null 2>&1; then
-      "$serves" "bundled server $verb — credential from the environment"
+      "$serves" "bundled server $verb — credential from the environment or plugin settings"
     else
       bad "credential found, but python3 is missing and the CLI cannot read it"
       info "install python3, or run 'kemory login' to use the CLI's own bridge"

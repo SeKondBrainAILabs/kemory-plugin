@@ -8,11 +8,20 @@
   },
   "homepage": "https://github.com/SeKondBrainAILabs/kemory-plugin",
   "license": "Apache-2.0",
+  "icon": "./assets/icon.svg",
   "keywords": [
     "memory",
     "kemory",
     "mcp",
     "persistence",
     "context"
-  ]
+  ],
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "Kemory API key (optional)",
+      "description": "Leave blank to sign in with /kemory:login instead. A Kemory API key here is kept in your system's secure credential store and used by the hooks and the memory tools.",
+      "sensitive": true
+    }
+  }
 }
