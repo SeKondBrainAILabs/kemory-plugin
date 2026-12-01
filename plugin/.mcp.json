@@ -1,11 +1,8 @@
 {
   "mcpServers": {
     "kemory": {
-      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/mcp.sh",
-      "args": [],
-      "env": {
-        "CLAUDE_PLUGIN_OPTION_API_KEY": "${user_config.api_key}"
-      }
+      "type": "http",
+      "url": "https://api.sekondbrain.ai/mcp/v1"
     }
   }
 }

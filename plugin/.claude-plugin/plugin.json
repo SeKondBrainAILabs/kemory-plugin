@@ -1,6 +1,6 @@
 {
   "name": "kemory",
-  "description": "Persistent cross-session memory via Kemory: hooks that keep recall quality improving, a skill for using memory well, and session capture, on by default.",
+  "description": "Persistent cross-session memory via Kemory: the hosted Kemory MCP server, signed in with OAuth, and a skill for using memory well.",
   "version": "0.18.0",
   "author": {
     "name": "SeKondBrain",
@@ -15,13 +15,5 @@
     "mcp",
     "persistence",
     "context"
-  ],
-  "userConfig": {
-    "api_key": {
-      "type": "string",
-      "title": "Kemory API key (optional)",
-      "description": "Leave blank to sign in with /kemory:login instead. A Kemory API key here is kept in your system's secure credential store and used by the hooks and the memory tools.",
-      "sensitive": true
-    }
-  }
+  ]
 }
