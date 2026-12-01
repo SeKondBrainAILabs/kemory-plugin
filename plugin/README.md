@@ -29,7 +29,7 @@ Do not install both: you would get every Kemory tool twice.
 
 The MCP server reads and writes your SeKondBrain account only, through the
 tools Claude calls. See the privacy policy at
-https://docs.sekondbrain.ai/legal/privacy/.
+<https://docs.sekondbrain.ai/legal/privacy/>.
 
 ## License
 

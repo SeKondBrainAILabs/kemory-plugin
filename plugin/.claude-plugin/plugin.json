@@ -8,6 +8,7 @@
   },
   "homepage": "https://github.com/SeKondBrainAILabs/kemory-plugin",
   "license": "Apache-2.0",
+  "privacyPolicyUrl": "https://docs.sekondbrain.ai/legal/privacy/",
   "icon": "./assets/icon.svg",
   "keywords": [
     "memory",
