@@ -90,6 +90,12 @@ Hooks:
   `check.sh`'s vermin step enforces it on `plugin/scripts`, and ruff targets py39. An
   import that needs newer must sit in `try/except ImportError` with `# novermin` on the
   import line, as `kemory_lib.py` does for `tomllib`.
+- For a file's mtime, try `stat -c %Y` first and BSD `stat -f %m` second
+  (`session-start.sh:29-32`). GNU `stat -f` prints filesystem info and exits 1, so
+  `stat -f ... || stat -c ...` captures both outputs.
+- `login.py` `write_credentials` merges the new token into the existing credential file
+  (the Kemory CLI writes a fresh one). A field kept from the old file must be kept only
+  for the same account (the email match there), or another account inherits it.
 
 Redaction (`plugin/scripts/redact.py`):
 
@@ -104,9 +110,20 @@ Redaction (`plugin/scripts/redact.py`):
   `SK_DASHED` is; a pattern that must take a whole block (private keys, `KEY`) runs as
   its own pass before `SECRET`. Compare main's and the new `redact()` on inputs like
   `sk-prod-db-password: <value>` before widening a pattern.
+- Widening a character class inside `SECRET` is the same hazard as adding a branch:
+  with `/` and `=` in the bearer class, `Bearer abcdefgh/token=se:cretvalue` redacted
+  to `[REDACTED]:cretvalue`, because the bearer match swallowed `token=` and stopped at
+  `:`. Move the wider shape to its own pattern unioned in `redact()` instead.
 - `redact()` runs on the whole raw prompt inside the synchronous prompt-recall hook
   (10 s timeout), before truncation, so every quantifier must be bounded: an uncapped
   `\b[a-z][a-z0-9+.-]*://...` took about 12 s on `'a.' * 20000`.
+- Each new bounded pattern needs its own adversarial timing input in a
+  `test_*_is_bounded` test: `test_prompt_recall_url_pattern_is_bounded` exercises only
+  `URL_PASSWORD`. Include repeated-header input: a separator class holding `-` let a
+  `Private-Lines:`-anchored scan run across headers, and `'Private-Lines: 1\n' * 6000`
+  took 5.4 s. Keep each payload under about 120 KB: hooks export it as `HOOK_INPUT`,
+  Linux refuses exec with an environment string over 128 KiB, and the hook then fails
+  open with no request, so the test proves nothing.
 - GitHub push protection scans pushes to this public repo. Build vendor-key test
   fixtures (Stripe, GitHub, Google) by string concatenation, never as one complete
   literal (`PREFIXED_SK_KEYS` in `test/test_hooks.py`).
@@ -168,7 +185,8 @@ If shellcheck is not on PATH (apt unreachable, `pip install` blocked by PEP 668)
 `python3 -m venv /tmp/tools && /tmp/tools/bin/pip install shellcheck-py ruff==0.17.6`
 provides both tools in `/tmp/tools/bin`. To clone the repo into `/tmp`, use
 `git clone --no-local`: `--local` fails with "Invalid cross-device link" when the
-workspace and `/tmp` are on different filesystems.
+workspace and `/tmp` are on different filesystems. Where `.git/config` is read-only,
+`git push -u` prints an error though the push succeeds; check with `git ls-remote`.
 
 ruff's B and F rules apply to Python moved out of a heredoc into a `.py` file: it trips
 B904 on `raise SystemExit(0)` inside `except` and F401 on unused imports. If the move
@@ -190,7 +208,10 @@ variable, so a variable that `.coveragerc` expands must not start with `KEMORY_`
 `plugin/scripts` must hold no `__pycache__` when tests run: `PrivacyDocTest` reads every
 file under it, and a `.pyc` holding a path string such as
 `/protocol/openid-connect/token` fails its endpoint scan. Compile with
-`PYTHONDONTWRITEBYTECODE=1` or delete the directory.
+`PYTHONDONTWRITEBYTECODE=1` or delete the directory. `python3 -I` ignores every
+`PYTHON*` variable, so a `-I` probe that imports `plugin/scripts/redact.py` writes
+`__pycache__` anyway: pass `-B` too, or set `sys.dont_write_bytecode = True` before the
+import.
 
 The tests start local HTTP servers on 127.0.0.1 and point `KEMORY_URL` at them. Some
 classes (`DuplicateServerTest`, `SkippedServerTest`) set `KEMORY_URL` to the hosted API
