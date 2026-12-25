@@ -4446,6 +4446,26 @@ class DuplicateServerTest(LocalServerTest):
                                       "args": ["--env", "prod", "mcp", "serve"]}})
         self.assertServed(self.launch())
 
+    def launch_with_env_equals_entry(self):
+        """A `--env=staging` CLI entry, with `kemory` on PATH so it is resolved."""
+        self.write_config({"kemory": {"command": "kemory",
+                                      "args": ["--env=staging", "mcp", "serve"]}})
+        path = f"{self.fake_kemory_dir()}:{self.env()['PATH']}"
+        return self.launch(PATH=path)
+
+    def test_yields_to_a_cli_entry_pinned_with_env_equals(self):
+        self.write_cli_credentials("https://api.kemory.s9n.ai", env="prod")
+        self.write_cli_credentials(self.mine, env="staging")
+        self.assertStoodDown(self.launch_with_env_equals_entry(), "kemory")
+
+    def test_does_not_yield_to_an_env_equals_entry_on_another_host(self):
+        self.write_cli_credentials(self.mine, env="prod")
+        self.write_cli_credentials("https://api.kemory.staging.s9n.ai", env="staging")
+        self.assertServed(self.launch_with_env_equals_entry())
+
+    def test_does_not_yield_when_a_resolvable_cli_entry_has_no_credentials_file(self):
+        self.assertServed(self.launch_with_env_equals_entry())
+
     def test_does_not_yield_to_a_cli_entry_whose_command_is_not_on_path(self):
         # What `kemory mcp install` writes is the bare name. A desktop app's
         # PATH lacks a Homebrew prefix such as ~/homebrew/bin, so the host
@@ -4733,6 +4753,16 @@ class MuseTranscriptTest(LocalServerTest):
         content = Recorder.posts[0][1]["content"]
         self.assertIn("add retries to the uploader", content)
         self.assertNotIn("STALE-DAY-PROMPT", content, "the newest match wins")
+
+    def test_capture_finds_session_log_under_xdg_data_home_holding_brackets(self):
+        data = pathlib.Path(self.home) / "data[x]"
+        d = data / "muse/sessions/2026/10/20/muse-1"
+        d.mkdir(parents=True)
+        (d / "session.jsonl").write_text(self.LOG.read_text())
+        r = self.run_hook("capture.sh", self.stop(), XDG_DATA_HOME=str(data))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertIn("add retries to the uploader", Recorder.posts[0][1]["content"])
 
     def test_capture_skips_caveat_prompts_in_a_muse_log(self):
         def started(prompt):
