@@ -3299,13 +3299,13 @@ class McpEntryTest(LocalServerTest):
                               text=True, capture_output=True,
                               env=self.env(with_cli, **extra))
 
-    def write_creds(self):
+    def write_creds(self, expires_at=None, issuer="https://issuer.invalid/realms/x"):
         d = pathlib.Path(self.home) / ".kemory"
         d.mkdir(parents=True, exist_ok=True)
         (d / "credentials-prod").write_text(json.dumps({
             "access_token": "tok", "refresh_token": "ref",
-            "expires_at": time.time() + 3600, "client_id": "kemory-cli",
-            "issuer": "https://issuer.invalid/realms/x",
+            "expires_at": expires_at or time.time() + 3600, "client_id": "kemory-cli",
+            "issuer": issuer,
             "kemory_url": f"http://127.0.0.1:{self.port}"}))
 
     REQ = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
@@ -3381,6 +3381,35 @@ class McpEntryTest(LocalServerTest):
         r = self.run_mcp([self.REQ], CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout, "")
+
+    def write_expired_creds(self):
+        # Nothing listens on port 1, so the refresh fails.
+        self.write_creds(expires_at=time.time() - 3600, issuer="http://127.0.0.1:1")
+
+    def test_claude_code_with_an_unrefreshable_token_exits_and_says_so(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertEqual(r.stdout, "", "neither bridge may start")
+        self.assertEqual(McpRecorder.requests, [])
+
+    def test_grok_with_an_unrefreshable_token_starts_the_bridge_signed_out(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=self.grok_root())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertNotIn("CLI-BRIDGE-RAN", r.stdout,
+                         "signed out, only the bundled bridge may serve")
+        reply = json.loads(r.stdout.strip())
+        self.assertEqual(reply["result"]["tools"], [{"name": "kemory_recall"}])
+        headers, _, _ = McpRecorder.requests[-1]
+        self.assertIsNone(headers.get("Authorization"),
+                          "the expired token must not be sent")
 
     def test_environment_credential_serves_through_the_bridge(self):
         r = self.run_mcp([self.REQ], with_cli=True, KEMORY_API_KEY="env-key")
