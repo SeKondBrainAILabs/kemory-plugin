@@ -4715,6 +4715,16 @@ class MuseTranscriptTest(LocalServerTest):
         self.assertIn("add retries to the uploader", content)
         self.assertNotIn("STALE-DAY-PROMPT", content, "the newest match wins")
 
+    def test_capture_finds_session_log_under_xdg_data_home_holding_brackets(self):
+        data = pathlib.Path(self.home) / "data[x]"
+        d = data / "muse/sessions/2026/10/20/muse-1"
+        d.mkdir(parents=True)
+        (d / "session.jsonl").write_text(self.LOG.read_text())
+        r = self.run_hook("capture.sh", self.stop(), XDG_DATA_HOME=str(data))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertIn("add retries to the uploader", Recorder.posts[0][1]["content"])
+
     def test_capture_skips_caveat_prompts_in_a_muse_log(self):
         def started(prompt):
             return json.dumps({"payload": {"kind": "run", "event": {
