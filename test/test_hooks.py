@@ -5,6 +5,9 @@ These drive the real scripts with synthetic payloads against a local HTTP
 server, so they exercise the shipped code rather than a copy of its logic.
 Run: python3 test/test_hooks.py
 """
+# The CI interpreter may be as old as 3.9, where `str | None` fails at import.
+from __future__ import annotations
+
 import ast
 import base64
 import copy
@@ -14,6 +17,7 @@ import http.server
 import json
 import os
 import pathlib
+import pkgutil
 import re
 import shlex
 import shutil
@@ -21,6 +25,7 @@ import signal
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -5859,6 +5864,20 @@ ALLOWED_IMPORTS = {"redact", "muse_log", "transcript", "hook_request", "kemory_l
 ALLOWED_EXEC_COMMANDS = {"kemory"}
 
 
+def stdlib_module_names():
+    """sys.stdlib_module_names, or a scan of the stdlib directory on 3.9."""
+    names = getattr(sys, "stdlib_module_names", None)
+    if names is not None:
+        return names
+    stdlib = sysconfig.get_paths()["stdlib"]
+    found = pkgutil.iter_modules([stdlib, os.path.join(stdlib, "lib-dynload")])
+    # tomllib is newer than 3.9; kemory_lib.py imports it behind a guard.
+    return {module.name for module in found} | set(sys.builtin_module_names) | {"tomllib"}
+
+
+STDLIB_MODULE_NAMES = stdlib_module_names()
+
+
 def plugin_dependency_violations(name, text, siblings):
     """Dependencies of one plugin/scripts file that CLAUDE.md does not allow.
 
@@ -5876,7 +5895,7 @@ def plugin_dependency_violations(name, text, siblings):
         modules.update(part.strip() for part in group.split(","))
     for module in sorted(modules):
         top = module.split(".")[0]
-        if top not in sys.stdlib_module_names and top not in ALLOWED_IMPORTS:
+        if top not in STDLIB_MODULE_NAMES and top not in ALLOWED_IMPORTS:
             found.append(f"{name}: imports {module}")
     for target in EXEC_PATTERN.findall(text):
         base = target.strip("\"'").rsplit("/", 1)[-1]
@@ -5902,7 +5921,7 @@ class PluginDependencyTest(unittest.TestCase):
     def test_module_names_do_not_shadow_the_stdlib_or_contain_a_hyphen(self):
         # plugin/scripts is first on sys.path, so a json.py here would replace the real json.
         bad = sorted(path.name for path in SCRIPTS.glob("*.py")
-                     if path.stem in sys.stdlib_module_names or "-" in path.stem)
+                     if path.stem in STDLIB_MODULE_NAMES or "-" in path.stem)
         self.assertEqual(bad, [], f"plugin/scripts module names that break the naming rule: {bad}")
 
     def test_muse_session_log_is_defined_once(self):
