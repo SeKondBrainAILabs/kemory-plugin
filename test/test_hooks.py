@@ -2833,6 +2833,23 @@ class CredentialTest(LocalServerTest):
         self.assertIn("Bearer still-good", out)
         self.assertEqual(Recorder.posts, [])
 
+    def test_file_without_an_access_token_is_neither_refreshed_nor_expired(self):
+        # An API key does not expire with expires_at. The second file keeps the
+        # refresh fields, so that a refresh attempt would reach the server.
+        creds = self.write_creds()
+        key_only = {"kemory_url": f"http://127.0.0.1:{self.port}",
+                    "api_key": "file-key", "expires_at": 1.0}
+        refreshable = json.loads(creds.read_text())
+        del refreshable["access_token"]
+        refreshable["api_key"] = "file-key"
+        for name, data in (("key only", key_only), ("refresh fields", refreshable)):
+            with self.subTest(name):
+                creds.write_text(json.dumps(data))
+                out = self.resolve().stdout
+                self.assertIn("X-API-Key: file-key", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(Recorder.posts, [])
+
     def test_prompt_recall_sends_the_selected_organisation(self):
         self.write_creds(expires_at=time.time() + 3600, active_org_id="org-b")
         e = clean_env()
