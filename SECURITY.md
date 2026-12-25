@@ -41,9 +41,10 @@ way, such as separate name and value fields
 (`{"key": "Authorization", "value": "..."}`, as Postman and HAR exports write
 it), Markdown marks around the header name, a prefixed or backtick string
 (`f"..."`, `b"..."`), double-escaped JSON, a value on the next line, or a value
-quoted apart from its scheme. A Token value in one letter case with no digit,
-`=` or inner `:`, such as one of only lower-case or only upper-case letters,
-passes through too.
+quoted apart from its scheme. A Token value with no digit, `=` or inner `:`
+also passes through unless an upper-case letter comes somewhere after a
+lower-case one: only lower-case letters, only upper-case letters and capitals
+first (`ABCdef`) are not caught.
 If you work with sensitive material, leave capture disabled.
 
 **Local state.** The files the plugin writes under `~/.kemory/`, and what each
