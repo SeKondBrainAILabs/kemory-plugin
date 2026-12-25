@@ -15,8 +15,9 @@ that covers, and set the variable to `0` if you do not want it.
 
 **Redaction is best-effort.** `plugin/scripts/redact.py` strips common secret
 shapes from both the session digest and the prompt-recall query (bearer tokens,
-the credential in `Authorization: Basic` and `Proxy-Authorization: Basic`
-headers, `api_key=`/`password=` assignments, including quoted
+the credential in `Authorization: Basic`, `Proxy-Authorization: Basic`,
+`Authorization: Token` and `Proxy-Authorization: Token` headers,
+`api_key=`/`password=` assignments, including quoted
 keys such as `"api_key": "..."`, `sk-` keys (including `sk-ant-` and
 `sk-proj-`), `gh*_`, GitHub fine-grained tokens (`github_pat_`), Stripe secret
 and restricted keys (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`), Google API
@@ -33,6 +34,14 @@ pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
 parts, and a digit-only value after a suffixed TOKEN name (`TOKEN_PIN_X=123456`).
+So can the credential in a Basic or Token `Authorization` header written another
+way, such as separate name and value fields
+(`{"key": "Authorization", "value": "..."}`, as Postman and HAR exports write
+it), Markdown marks around the header name, a prefixed or backtick string
+(`f"..."`, `b"..."`), double-escaped JSON, a value on the next line, or a value
+quoted apart from its scheme. A Token value in one letter case with no digit,
+`=` or inner `:`, such as one of only lower-case or only upper-case letters,
+passes through too.
 If you work with sensitive material, leave capture disabled.
 
 **Local state.** The files the plugin writes under `~/.kemory/`, and what each
