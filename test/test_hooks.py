@@ -450,6 +450,67 @@ class HookTest(LocalServerTest):
         self.assertNotIn("burst-turn-05", body["content"])
         self.assertIn("burst-turn-06", body["content"])
 
+    def test_capture_non_numeric_max_turns_uses_the_default_of_12(self):
+        body = self._capture_burst(15, KEMORY_CAPTURE_MAX_TURNS="abc")
+        self.assertEqual(body["metadata"]["turns"], 12)
+        self.assertIn("turns 4-15)", body["content"])
+
+    # --- hook payload and credential guard (hook_request.py) --------------
+    def sending_hook_payloads(self):
+        """A payload for each sending hook that makes it send a request."""
+        return {
+            "capture": {"session_id": "s",
+                        "transcript_path": self.transcript("add retries")},
+            "prompt-recall": {"session_id": "s",
+                              "prompt": "how do we deploy the billing service"},
+        }
+
+    def run_sending_hook(self, cmd, stdin, **env):
+        Recorder.posts.clear()
+        return run_with_timeout(cmd, input=stdin, text=True, capture_output=True,
+                                env=self.env(**env))
+
+    def run_sending_program(self, hook, hook_input, auth_header):
+        """Run the hook's Python program, whose exit status and stderr the shell
+        wrapper would hide."""
+        program = SCRIPTS / f"{hook.replace('-', '_')}.py"
+        return self.run_sending_hook(
+            [sys.executable, str(program)], "",
+            KEMORY_SCRIPT_DIR=str(SCRIPTS), PYTHONDONTWRITEBYTECODE="1",
+            KEMORY_BASE_URL=f"http://127.0.0.1:{self.port}",
+            KEMORY_AUTH_HEADER=auth_header, KEMORY_NAMESPACE="user:sessions",
+            HOOK_INPUT=hook_input)
+
+    def test_sending_hooks_stay_silent_on_a_payload_that_is_not_json(self):
+        for hook, payload in self.sending_hook_payloads().items():
+            cmd = [str(SCRIPTS / f"{hook}.sh")]
+            truncated = json.dumps(payload)[:-1]
+            for stdin in ("not json", truncated, ""):
+                with self.subTest(hook=hook, stdin=stdin):
+                    r = self.run_sending_hook(cmd, stdin, KEMORY_API_KEY="k")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                    self.assertEqual(Recorder.posts, [])
+            with self.subTest(hook=hook, stdin="valid"):
+                self.run_sending_hook(cmd, json.dumps(payload), KEMORY_API_KEY="k")
+                self.assertEqual(len(Recorder.posts), 1)
+
+    def test_sending_programs_exit_cleanly_on_a_payload_that_is_not_json(self):
+        for hook in self.sending_hook_payloads():
+            with self.subTest(hook=hook):
+                r = self.run_sending_program(hook, "not json", "X-API-Key: k")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(Recorder.posts, [])
+
+    def test_sending_programs_send_nothing_with_an_empty_credential(self):
+        for hook, payload in self.sending_hook_payloads().items():
+            with self.subTest(hook=hook):
+                r = self.run_sending_program(hook, json.dumps(payload), "X-API-Key: ")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(Recorder.posts, [])
+                self.run_sending_program(hook, json.dumps(payload), "X-API-Key: k")
+                self.assertEqual(len(Recorder.posts), 1)
+
     def test_capture_window_label_counts_from_the_captured_mark(self):
         t = self.transcript("burst-turn-01", "burst-turn-02", "burst-turn-03")
         args = {"session_id": "s", "transcript_path": t}
