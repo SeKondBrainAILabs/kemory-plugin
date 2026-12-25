@@ -85,6 +85,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
     memories_status: int = 201
     get_status: int = 200
     # Body for GET /api/v1/agents; None serves get_payload like any other GET.
+    # bytes are sent as they are, for a reply that is not JSON.
     agents_payload = None
     # kemory_whoami structuredContent served on /mcp/v1; None leaves that path
     # to the default reply, as when the server cannot name the organisation.
@@ -146,7 +147,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
         body = Recorder.get_payload
         if self.path.startswith("/api/v1/agents") and Recorder.agents_payload is not None:
             body = Recorder.agents_payload
-        self.wfile.write(json.dumps(body).encode())
+        self.wfile.write(body if isinstance(body, bytes) else json.dumps(body).encode())
 
     def log_message(self, *a):
         pass
@@ -2631,6 +2632,44 @@ class HookTest(LocalServerTest):
         self.assertIn("could not ask the Kemory server", r.stdout)
         self.assertNotIn("never seen", r.stdout)
 
+    def assert_connection_unknown(self, payload):
+        Recorder.agents_payload = payload
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("could not ask the Kemory server", r.stdout)
+        self.assertNotIn("memory tools connect from", r.stdout)
+        self.assertNotIn("never seen", r.stdout)
+
+    def test_status_does_not_read_rows_from_a_non_list_reply(self):
+        self.assert_connection_unknown({"agents": [self.agent()]})
+
+    def test_status_cannot_say_when_the_agents_reply_is_not_json(self):
+        self.assert_connection_unknown(b"<html>Bad gateway</html>")
+
+    def test_status_skips_agent_rows_that_are_not_objects(self):
+        Recorder.agents_payload = [None, "claude-code", self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_says_never_seen_when_no_last_active_at_parses(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at=value)
+                                   for value in ("yesterday", "", None)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("never seen the memory tools connect", r.stdout)
+
+    def test_status_reads_past_an_unparseable_last_active_at(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at="yesterday"),
+                                   self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_reads_a_timestamp_without_a_timezone_as_utc(self):
+        row = self.agent(days_ago=12)
+        row["last_active_at"] = row["last_active_at"].rstrip("Z")
+        Recorder.agents_payload = [row]
+        # 14 hours behind UTC: read as local time, the row would be 11 days old.
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t", TZ="XXX+14")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
     def test_status_skips_the_check_for_an_api_key(self):
         # An API key authenticates as its own agent; there is no claude-code
         # row to expect, so the check would only ever be a false alarm.
@@ -3194,13 +3233,13 @@ class McpEntryTest(LocalServerTest):
                               text=True, capture_output=True,
                               env=self.env(with_cli, **extra))
 
-    def write_creds(self):
+    def write_creds(self, expires_at=None, issuer="https://issuer.invalid/realms/x"):
         d = pathlib.Path(self.home) / ".kemory"
         d.mkdir(parents=True, exist_ok=True)
         (d / "credentials-prod").write_text(json.dumps({
             "access_token": "tok", "refresh_token": "ref",
-            "expires_at": time.time() + 3600, "client_id": "kemory-cli",
-            "issuer": "https://issuer.invalid/realms/x",
+            "expires_at": expires_at or time.time() + 3600, "client_id": "kemory-cli",
+            "issuer": issuer,
             "kemory_url": f"http://127.0.0.1:{self.port}"}))
 
     REQ = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
@@ -3276,6 +3315,35 @@ class McpEntryTest(LocalServerTest):
         r = self.run_mcp([self.REQ], CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout, "")
+
+    def write_expired_creds(self):
+        # Nothing listens on port 1, so the refresh fails.
+        self.write_creds(expires_at=time.time() - 3600, issuer="http://127.0.0.1:1")
+
+    def test_claude_code_with_an_unrefreshable_token_exits_and_says_so(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertEqual(r.stdout, "", "neither bridge may start")
+        self.assertEqual(McpRecorder.requests, [])
+
+    def test_grok_with_an_unrefreshable_token_starts_the_bridge_signed_out(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=self.grok_root())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertNotIn("CLI-BRIDGE-RAN", r.stdout,
+                         "signed out, only the bundled bridge may serve")
+        reply = json.loads(r.stdout.strip())
+        self.assertEqual(reply["result"]["tools"], [{"name": "kemory_recall"}])
+        headers, _, _ = McpRecorder.requests[-1]
+        self.assertIsNone(headers.get("Authorization"),
+                          "the expired token must not be sent")
 
     def test_environment_credential_serves_through_the_bridge(self):
         r = self.run_mcp([self.REQ], with_cli=True, KEMORY_API_KEY="env-key")
@@ -4442,6 +4510,26 @@ class DuplicateServerTest(LocalServerTest):
                                       "args": ["--env", "prod", "mcp", "serve"]}})
         self.assertServed(self.launch())
 
+    def launch_with_env_equals_entry(self):
+        """A `--env=staging` CLI entry, with `kemory` on PATH so it is resolved."""
+        self.write_config({"kemory": {"command": "kemory",
+                                      "args": ["--env=staging", "mcp", "serve"]}})
+        path = f"{self.fake_kemory_dir()}:{self.env()['PATH']}"
+        return self.launch(PATH=path)
+
+    def test_yields_to_a_cli_entry_pinned_with_env_equals(self):
+        self.write_cli_credentials("https://api.kemory.s9n.ai", env="prod")
+        self.write_cli_credentials(self.mine, env="staging")
+        self.assertStoodDown(self.launch_with_env_equals_entry(), "kemory")
+
+    def test_does_not_yield_to_an_env_equals_entry_on_another_host(self):
+        self.write_cli_credentials(self.mine, env="prod")
+        self.write_cli_credentials("https://api.kemory.staging.s9n.ai", env="staging")
+        self.assertServed(self.launch_with_env_equals_entry())
+
+    def test_does_not_yield_when_a_resolvable_cli_entry_has_no_credentials_file(self):
+        self.assertServed(self.launch_with_env_equals_entry())
+
     def test_does_not_yield_to_a_cli_entry_whose_command_is_not_on_path(self):
         # What `kemory mcp install` writes is the bare name. A desktop app's
         # PATH lacks a Homebrew prefix such as ~/homebrew/bin, so the host
@@ -4729,6 +4817,16 @@ class MuseTranscriptTest(LocalServerTest):
         content = Recorder.posts[0][1]["content"]
         self.assertIn("add retries to the uploader", content)
         self.assertNotIn("STALE-DAY-PROMPT", content, "the newest match wins")
+
+    def test_capture_finds_session_log_under_xdg_data_home_holding_brackets(self):
+        data = pathlib.Path(self.home) / "data[x]"
+        d = data / "muse/sessions/2026/10/20/muse-1"
+        d.mkdir(parents=True)
+        (d / "session.jsonl").write_text(self.LOG.read_text())
+        r = self.run_hook("capture.sh", self.stop(), XDG_DATA_HOME=str(data))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertIn("add retries to the uploader", Recorder.posts[0][1]["content"])
 
     def test_capture_skips_caveat_prompts_in_a_muse_log(self):
         def started(prompt):
