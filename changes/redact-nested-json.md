@@ -1,0 +1,2 @@
+### Fixed
+- **Passwords, API keys and tokens in nested JSON are now redacted.** A log line whose JSON body holds more JSON was sent in clear, in both the session digest and the recall search. So were some secrets one level down or less: `sk-` keys and `Authorization: Basic` credentials after an escaped line break, values on the line after their name, cut-off PEM keys and PuTTY keys. If you pasted a credential in any of these forms, change it.
