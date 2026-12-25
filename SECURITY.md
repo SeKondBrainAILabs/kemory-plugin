@@ -26,7 +26,9 @@ AWS access key ids, `SECRET…KEY=` assignments such as `AWS_SECRET_ACCESS_KEY=`
 `PRIVATE_KEY=`, `ACCESS_KEY=` and `AccountKey=`, upper-case names with a
 suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`, and the
 password in
-`scheme://user:pass@host` URLs) before upload, and replaces whole PEM, OpenSSH
+`scheme://user:pass@host` URLs, and the text of XML elements whose names end in
+such a keyword, such as `<password>...</password>` or
+`<apiToken>...</apiToken>`) before upload, and replaces whole PEM, OpenSSH
 and PGP private-key blocks, from the BEGIN line to the END line, and the
 private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
 `Private-MAC` line (a `.ppk` file has no BEGIN line). This is
