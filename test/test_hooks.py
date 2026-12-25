@@ -1204,6 +1204,174 @@ class HookTest(LocalServerTest):
                 self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
                 self.assertTrue(self.searches(), "the hook never reached the search")
 
+    def test_curl_user_password_is_redacted(self):
+        # curl -u / --user user:password is a common way a password reaches a
+        # prompt, and no pattern matches it.
+        for flag in ("-u ", "--user ", "--user="):
+            with self.subTest(flag=flag):
+                line = f"curl {flag}admin:S3cretPassw0rd https://ci.example.test/api"
+                Recorder.posts.clear()
+                self.recall(prompt=line + " returns 401, why")
+                self.assertNotIn("S3cretPassw0rd", self.searches()[0]["query"])
+
+    def test_capture_redacts_user_flag_passwords(self):
+        # Exact output: only the password goes, so the flag, the user name and
+        # the rest of the command stay readable.
+        url = " https://x.test"
+        cases = [(f"curl {before}S3cretPassw0rd{after}{url}",
+                  f"curl {before}[REDACTED]{after}{url}")
+                 for before, after in (
+                     ("-u admin:", ""), ("--user admin:", ""), ("--user=admin:", ""),
+                     ("-uadmin:", ""), ("-u$USER:", ""), ("-u${USER}:", ""),
+                     ("-u:", ""), ("-sSu admin:", ""), ("-U proxy:", ""),
+                     ("--proxy-user proxy:", ""),
+                     ('-u "admin:', '"'), ("--user='admin:", "'"),
+                     ('-u "$USER":', ""), ('-u "admin":', ""), ("-u 'admin':", ""),
+                     ("-u $USER:", ""), ("-u :", ""),
+                 )]
+        cases += [
+            ('curl -u "admin:my pass S3cretPassw0rd" https://x.test',
+             'curl -u "admin:[REDACTED]" https://x.test'),
+            ('curl -u admin:"my S3cretPassw0rd" https://x.test',
+             "curl -u admin:[REDACTED] https://x.test"),
+            ('curl -u "admin":"S3cretPassw0rd" https://x.test',
+             'curl -u "admin":[REDACTED] https://x.test'),
+            ("curl -u 'admin':'S3cretPassw0rd' https://x.test",
+             "curl -u 'admin':[REDACTED] https://x.test"),
+            ("$CURL -u admin:S3cretPassw0rd x.test",
+             "$CURL -u admin:[REDACTED] x.test"),
+            ('["curl", "-u", "admin:S3cretPassw0rd", "https://x.test"]',
+             '["curl", "-u", "admin:[REDACTED]", "https://x.test"]'),
+            ("curl -u admin:a:b@c,d;S3cretPassw0rd https://x.test",
+             "curl -u admin:[REDACTED] https://x.test"),
+            ("curl -u 'admin:$ecretS3cretPassw0rd' https://x.test",
+             "curl -u 'admin:[REDACTED]' https://x.test"),
+            ("curl -u admin:S3cretPassw0rd password=hunter22x",
+             "curl -u admin:[REDACTED] [REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertIn(expected, self._captured(line))
+        # Glued quotes and JSON-escaped text, where the backslashes are literal.
+        for line in (
+            'curl -u"admin:S3cretPassw0rd" x',
+            r'curl -u \"admin\":\"S3cretPassw0rd\" x',
+            "curl -u'$USER:S3cretPassw0rd' x",
+            r'-u \"admin:S3cretPassw0rd z\"',
+            r'{"cmd": "curl -u \"$USER\":S3cretPassw0rd x"}',
+            r"a\ncurl -u admin:S3cretPassw0rd x",
+            r'{"cmd": "curl -u admin:\"my S3cretPassw0rd\" x"}',
+            r'curl -u admin:"my\"x S3cretPassw0rd" x',
+        ):
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn("S3cretPassw0rd", content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_covered_user_flag_shape(self):
+        # Every flag with every user name and quoting, plain and JSON-encoded.
+        # 80 lines share one capture: one capture each is too slow, and the
+        # digest is cut at 8000 characters. One placeholder per line shows that
+        # no line was cut off or swallowed by its neighbour.
+        flags = ("-u ", "-u", "-U ", "-sSu ", "--user ", "--user=", "--proxy-user ")
+        users = ("admin", "a.b+c@corp.test", "$USER", "${USER}", "CORP\\admin", "")
+        commands = []
+        for flag in flags:
+            for user in users:
+                values = [f"{user}:S3cretPassw0rd"]
+                for q in ("'", '"'):
+                    values += [
+                        f"{q}{user}{q}:S3cretPassw0rd",
+                        f"{user}:{q}my S3cretPassw0rd{q}",
+                        f"{q}{user}{q}:{q}my S3cretPassw0rd{q}",
+                        f"{q}{user}:my S3cretPassw0rd{q}",
+                    ]
+                for value in values:
+                    # Not covered: an empty quoted user name glued to the flag.
+                    if flag == "-u" and not user and value[0] in "'\"":
+                        continue
+                    commands.append(f"curl {flag}{value} x")
+        lines = []
+        for command in commands:
+            lines += [command, json.dumps({"cmd": command})]
+        for q in ("'", '"'):
+            for flag in ("-u", "-U", "--user", "--proxy-user"):
+                argv = f"[{q}curl{q}, {q}{flag}{q}, {q}admin:my S3cretPassw0rd{q}]"
+                lines += [argv, json.dumps(argv)]
+        for first in range(0, len(lines), 80):
+            chunk = lines[first:first + 80]
+            with self.subTest(first=chunk[0]):
+                content = self._captured("\n".join(chunk))
+                leaked = [s for s in content.splitlines() if "S3cretPassw0rd" in s]
+                self.assertEqual(leaked, [])
+                self.assertEqual(content.count("[REDACTED]"), len(chunk))
+
+    def test_user_flag_without_a_password_is_left_alone(self):
+        # No password: a bare or empty user, a uid:gid pair, a URL, a variable
+        # or placeholder, and text that only names the flag.
+        for line in (
+            "curl -u admin https://ci.example.test:8443/api",
+            "curl -u admin: https://x.test",
+            "curl -u: x",
+            "sudo -u postgres psql",
+            "git push -u origin HEAD:main",
+            "systemctl --user status: ok",
+            "curl -u '' https://x.test:8443/a",
+            'curl -u "admin":"" https://x.test',
+            "docker run -u 1000:1000 img",
+            "docker run -u1000:1000 img",
+            'docker run --user "1000:1000" img',
+            'docker run --user "$(id -u):$(id -g)" img',
+            'docker run -u "$(id -u)":"$(id -g)" img',
+            "docker run -u $(id -u):$(id -g) img",
+            "docker run -u$(id -u):$(id -g) img",
+            "curl -u $USER:$PASS https://x.test",
+            "curl -u$USER:$PASS x",
+            'curl -u "${USER}:${PASS}" https://x.test',
+            'curl -u "$USER":"$PASS" https://x.test',
+            'curl -u "$USER:$PASS" https://x.test',
+            "curl -u <user>:<password> https://x.test",
+            'sqlmap -u "http://site.test/?id=1"',
+            "ffuf -u https://site.test:8443/FUZZ",
+            "pip install --user git+https://github.com/x/y",
+            'the "-u" option: it sets the user',
+            "'-u' means: unbuffered output",
+            "-u: the user name",
+            "use -u/--user: name and password",
+            '{"--user": "admin", "x": "y"}',
+            '["curl","-u","admin","https://x.test:8443"]',
+            'p.add_argument("--user")  # note: required',
+            'p.add_argument("-u", "--user", help="login: name")',
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
+    def test_prompt_recall_user_flag_pattern_is_bounded(self):
+        # Prompts shaped to make the -u/--user pattern rescan: flags with no
+        # value, quotes that never close and runs as long as each cap. Sized by
+        # JSON length: quotes double in HOOK_INPUT, and past 128 KiB the hook
+        # cannot start at all. The synchronous recall hook has a 10 s timeout.
+        for unit in (
+            "-u ",
+            '-u "',
+            '"-u", ',
+            '-u aaaa:"',
+            "-u " + "a" * 250 + " ",
+            '-u a:"' + "b" * 4000,
+            '-u "' + "a" * 250 + '" ',
+            r"-u a:\"b ",
+            "-u$",
+        ):
+            prompt = unit * (110_000 // (len(json.dumps(unit)) - 2))
+            with self.subTest(unit=unit[:30]):
+                self.assertTrue(100_000 <= len(json.dumps(prompt)) <= 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
     # An upper-case keyword followed by a suffix before the separator.
     SUFFIXED_NAMES = [
         ("SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3", "a1b2c3a1b2c3a1b2c3"),
