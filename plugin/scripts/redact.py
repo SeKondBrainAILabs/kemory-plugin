@@ -213,6 +213,26 @@ AUTH_BASIC = re.compile(
     r'([^\s"\'\\,;$<{][^\s"\'\\,;]{5,511})'
 )
 
+# The text of an XML element whose name ends in a SECRET keyword (Maven
+# settings.xml, Tomcat and .NET configs), where no ':' or '=' follows the
+# keyword. Its own pattern, not a branch of SECRET, and only group 1, the text,
+# is redacted, so the tags stay readable. A closing tag with such a name must
+# follow ('<\/' in JSON too), so prose that mentions <password> stays.
+# Not matched: a plain value under 6 or over 16384 characters; CDATA under 6 or
+# over 1000 characters; an element with no closing tag; a value next to a child
+# element or comment (<password><value>..</value></password>); HTML-escaped tags
+# (&lt;password&gt;); a '<' inside an attribute, or attributes over 512
+# characters; a name held in an attribute or sibling element
+# (<add key="DbPassword" value=".."/>).
+# Every quantifier is bounded. No \s* goes before the plain value: whitespace
+# matches both, so a long run of spaces would be quadratic.
+_XML_NAME = r'[\w.:-]{0,64}' + _KEYWORD
+XML_ELEMENT = re.compile(
+    r'(?i)<' + _XML_NAME + r'(?:\s[^<>]{0,512})?>'
+    r'(\s{0,64}<!\[CDATA\[[\s\S]{6,1000}?\]\]>\s{0,64}|[^<]{6,16384})'
+    r'(?=<\\?/' + _XML_NAME + r'\s{0,64}>)'
+)
+
 PLACEHOLDER = "[REDACTED]"
 
 
@@ -247,8 +267,8 @@ def redact(text: str) -> str:
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED
-    # and the four vendor key patterns, URL_PASSWORD's password group and
-    # AUTH_BASIC's credential group.
+    # and the four vendor key patterns, URL_PASSWORD's password group,
+    # AUTH_BASIC's credential group and XML_ELEMENT's text group.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -263,6 +283,7 @@ def redact(text: str) -> str:
         ]
         + [m.span(1) for m in URL_PASSWORD.finditer(text)]
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
+        + [m.span(1) for m in XML_ELEMENT.finditer(text)]
     )
     merged = []
     for start, end in spans:

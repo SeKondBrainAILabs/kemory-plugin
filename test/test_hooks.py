@@ -930,6 +930,15 @@ class HookTest(LocalServerTest):
         "Authorization: Basic authentication is weak",
         "Authorization: Basic Authentication is weak",
         "Authorization: Basic YOUR_CREDENTIALS_HERE",
+        # XML element names mentioned in a sentence, or that only hold a keyword
+        # without ending in it.
+        "add a <password> element to settings.xml",
+        "the <password> goes inside <server>, before </server>",
+        "config: <tokenCount>1234567</tokenCount>",
+        "config: <maxTokens>4096000</maxTokens>",
+        "form: <label>Password required</label>",
+        "staff: <secretary>Jane Smithson</secretary>",
+        # The names of secrets in JSON nested in JSON, with no value to redact.
         '{\\\\\\"token\\\\\\": null}',
         '{\\\\\\"TOKEN_COUNT\\\\\\": 123456}',
         'the \\\\\\"password\\\\\\" field is required',
@@ -1544,6 +1553,99 @@ class HookTest(LocalServerTest):
                 content = self._captured(line)
                 self.assertNotIn(fragment, content)
                 self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_xml_password_elements(self):
+        # Maven settings.xml, .NET and Tomcat configs hold the password as an
+        # element's text, with no ':' or '=' after the keyword.
+        cases = [
+            ("settings.xml: <password>" + "hunter2" + "secretvalue</password>",
+             "hunter2secretvalue"),
+            ("settings.xml: <server><id>x</id><password>" + "S3cret"
+             + "Passw0rd</password></server>",
+             "S3cretPassw0rd"),
+            ("config: <apiToken>" + "abcdefgh" + "ijklmnop1234</apiToken>",
+             "abcdefghijklmnop1234"),
+        ]
+        for line, value in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_xml_element_redaction_keeps_the_tags(self):
+        value = "S3cret" + "Passw0rd"
+        token = "abcdefgh" + "1234"
+        cases = [
+            ("<server><id>x</id><password>" + value + "</password></server>",
+             "<server><id>x</id><password>[REDACTED]</password></server>"),
+            ('<wsse:Password Type="x#PasswordText">' + value + "</wsse:Password>",
+             '<wsse:Password Type="x#PasswordText">[REDACTED]</wsse:Password>'),
+            ("<db.password>" + value + "</db.password>",
+             "<db.password>[REDACTED]</db.password>"),
+            ("<password><![CDATA[a<b&" + value + "]]></password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>\n    " + value + "\n  </password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>correct horse, " + "battery; staple</password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>" + value + "<\\/password>",
+             "<password>[REDACTED]<\\/password>"),
+            ("<clientSecret>" + value + "</clientSecret><token>" + token
+             + "</token>",
+             "<clientSecret>[REDACTED]</clientSecret><token>[REDACTED]</token>"),
+        ]
+        for element, expected in cases:
+            with self.subTest(element=element):
+                self.assertIn("config: " + expected,
+                              self._captured("config: " + element))
+
+    def test_capture_redacts_every_keyword_as_an_xml_element(self):
+        # One element name or more for each alternative of the keyword list.
+        names = ["apiKey", "api_token", "accessToken", "auth-token", "token",
+                 "secretKey", "aws_secret_access_key", "privateKey",
+                 "accessKey", "accountKey", "clientSecret", "password",
+                 "passwd", "pwd"]
+        value = "S3cret" + "Passw0rd"
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"config: <{name}>[REDACTED]</{name}>",
+                    self._captured(f"config: <{name}>{value}</{name}>"))
+
+    def test_xml_element_minimum_length_is_six(self):
+        self.assertIn("config: <password>[REDACTED]</password>",
+                      self._captured("config: <password>abc123</password>"))
+        for line in ("config: <password>abc12</password>",
+                     "config: <password></password>"):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
+    def test_prompt_recall_redacts_xml_password_elements(self):
+        value = "S3cret" + "Passw0rd"
+        self.recall(prompt="why does <password>" + value
+                    + "</password> fail in settings.xml")
+        query = self.searches()[0]["query"]
+        self.assertNotIn(value, query)
+        self.assertIn("<password>[REDACTED]</password>", query)
+
+    def test_prompt_recall_xml_element_pattern_is_bounded(self):
+        # Unterminated CDATA sections and start tags, a long blank element and
+        # long hyphenated names full of keywords. The synchronous recall hook
+        # has a 10 s timeout.
+        prompts = [
+            "<password><![CDATA[" * 6000,
+            "<password " * 11000,
+            "<password>" + " " * 110000 + "x",
+            ("<" + "secret-" * 13) * 1290,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_capture_redacts_a_json_escaped_private_key(self):
         # A service-account file pasted whole: newlines are a literal backslash-n.

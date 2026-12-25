@@ -25,7 +25,9 @@ AWS access key ids, `SECRET…KEY=` assignments such as `AWS_SECRET_ACCESS_KEY=`
 `PRIVATE_KEY=`, `ACCESS_KEY=` and `AccountKey=`, upper-case names with a
 suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`, and the
 password in
-`scheme://user:pass@host` URLs) before upload, and replaces whole PEM, OpenSSH
+`scheme://user:pass@host` URLs, and the text of XML elements whose names end in
+such a keyword, such as `<password>...</password>` or
+`<apiToken>...</apiToken>`) before upload, and replaces whole PEM, OpenSSH
 and PGP private-key blocks, from the BEGIN line to the END line, and the
 private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
 `Private-MAC` line (a `.ppk` file has no BEGIN line). Secrets in JSON nested
@@ -33,10 +35,11 @@ inside JSON strings (a pasted log line), where backslash escapes stand for the
 quotes and line breaks, are covered too. What is not covered there, and is sent
 in clear: more than 32 backslashes in a row before a quote or line break, which
 JSON nested more than four further levels can reach; quotes written as
-`\u0022`; a secret whose own `/` is written `\/`; and an escaped tab or line
+`\u0022`; a secret whose own `/` is written `\/`; an escaped tab or line
 break (a typed-out `\t` or `\n`) between a scheme word and what follows it, as
 in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
-`Basic\t<credential>`. This is
+`Basic\t<credential>`; and a `<![CDATA[...]]>` section that an escaped line
+break or tab separates from its element's opening tag. This is
 pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
