@@ -4407,6 +4407,26 @@ class DuplicateServerTest(LocalServerTest):
                                       "args": ["--env", "prod", "mcp", "serve"]}})
         self.assertServed(self.launch())
 
+    def launch_with_env_equals_entry(self):
+        """A `--env=staging` CLI entry, with `kemory` on PATH so it is resolved."""
+        self.write_config({"kemory": {"command": "kemory",
+                                      "args": ["--env=staging", "mcp", "serve"]}})
+        path = f"{self.fake_kemory_dir()}:{self.env()['PATH']}"
+        return self.launch(PATH=path)
+
+    def test_yields_to_a_cli_entry_pinned_with_env_equals(self):
+        self.write_cli_credentials("https://api.kemory.s9n.ai", env="prod")
+        self.write_cli_credentials(self.mine, env="staging")
+        self.assertStoodDown(self.launch_with_env_equals_entry(), "kemory")
+
+    def test_does_not_yield_to_an_env_equals_entry_on_another_host(self):
+        self.write_cli_credentials(self.mine, env="prod")
+        self.write_cli_credentials("https://api.kemory.staging.s9n.ai", env="staging")
+        self.assertServed(self.launch_with_env_equals_entry())
+
+    def test_does_not_yield_when_a_resolvable_cli_entry_has_no_credentials_file(self):
+        self.assertServed(self.launch_with_env_equals_entry())
+
     def test_does_not_yield_to_a_cli_entry_whose_command_is_not_on_path(self):
         # What `kemory mcp install` writes is the bare name. A desktop app's
         # PATH lacks a Homebrew prefix such as ~/homebrew/bin, so the host
