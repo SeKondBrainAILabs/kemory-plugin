@@ -85,6 +85,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
     memories_status: int = 201
     get_status: int = 200
     # Body for GET /api/v1/agents; None serves get_payload like any other GET.
+    # bytes are sent as they are, for a reply that is not JSON.
     agents_payload = None
     # kemory_whoami structuredContent served on /mcp/v1; None leaves that path
     # to the default reply, as when the server cannot name the organisation.
@@ -146,7 +147,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
         body = Recorder.get_payload
         if self.path.startswith("/api/v1/agents") and Recorder.agents_payload is not None:
             body = Recorder.agents_payload
-        self.wfile.write(json.dumps(body).encode())
+        self.wfile.write(body if isinstance(body, bytes) else json.dumps(body).encode())
 
     def log_message(self, *a):
         pass
@@ -2731,6 +2732,44 @@ class HookTest(LocalServerTest):
         r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
         self.assertIn("could not ask the Kemory server", r.stdout)
         self.assertNotIn("never seen", r.stdout)
+
+    def assert_connection_unknown(self, payload):
+        Recorder.agents_payload = payload
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("could not ask the Kemory server", r.stdout)
+        self.assertNotIn("memory tools connect from", r.stdout)
+        self.assertNotIn("never seen", r.stdout)
+
+    def test_status_does_not_read_rows_from_a_non_list_reply(self):
+        self.assert_connection_unknown({"agents": [self.agent()]})
+
+    def test_status_cannot_say_when_the_agents_reply_is_not_json(self):
+        self.assert_connection_unknown(b"<html>Bad gateway</html>")
+
+    def test_status_skips_agent_rows_that_are_not_objects(self):
+        Recorder.agents_payload = [None, "claude-code", self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_says_never_seen_when_no_last_active_at_parses(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at=value)
+                                   for value in ("yesterday", "", None)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("never seen the memory tools connect", r.stdout)
+
+    def test_status_reads_past_an_unparseable_last_active_at(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at="yesterday"),
+                                   self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_reads_a_timestamp_without_a_timezone_as_utc(self):
+        row = self.agent(days_ago=12)
+        row["last_active_at"] = row["last_active_at"].rstrip("Z")
+        Recorder.agents_payload = [row]
+        # 14 hours behind UTC: read as local time, the row would be 11 days old.
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t", TZ="XXX+14")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
 
     def test_status_skips_the_check_for_an_api_key(self):
         # An API key authenticates as its own agent; there is no claude-code
