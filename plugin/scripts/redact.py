@@ -208,6 +208,56 @@ XML_ELEMENT = re.compile(
     r'(?=<\\?/' + _XML_NAME + r'\s{0,64}>)'
 )
 
+# The password in a user:password argument of -u, -U, --user or --proxy-user
+# (curl and the like), on any command: aliases, $CURL and prose leak it too.
+# The flag ends a short cluster (-sSu), takes spaces, '=' or list commas before
+# the value, or has it glued on (-uadmin:pw). Only the password is redacted:
+# redact() takes the one group that matched, chosen by how the value is quoted
+# (JSON-escaped quote, double, single, or none before the user name). A quote
+# glued to the flag must be followed by a user name character, or the closing
+# quote of "-u" would read as an opening one and take the prose after it.
+# Left alone: uid:gid numbers, and in place of the password a '//' (URL) or a
+# reference ($(...), ${...}, a whole $UPPER_CASE, <name>, {name}). It is its
+# own pattern, not a branch of SECRET: a branch there would win the leftmost
+# match and leak a later secret. The flags are case-sensitive, and every
+# quantifier is bounded: redact() runs on the whole raw prompt in the
+# synchronous prompt-recall hook.
+#
+# Any command's -u counts, so the text after the first ':' also goes from
+# harmless values such as docker's -u node:node or rsync -avu host:/path.
+# Best-effort, these still pass: a key as the user name with an empty password,
+# an all-digit pair, a password shaped like one of the references above or
+# starting with '//', unusual quoting or backslash escapes, other joins (a
+# line break, a space after '='), a value glued to a cluster, more than 8
+# letters before the u, a user name over 256 characters and the part of a
+# password past 4096.
+_ARG_END = r'(?![^\s"\'`\\])'
+_NOT_REF = (
+    r'(?!//|\\?["\']?(?:\$[({]'
+    r'|(?:\$[A-Z_][A-Z0-9_]{0,63}|<[^<>\s]{1,64}>|\{[^{}\s]{1,64}\})'
+    + _ARG_END + r'))'
+)
+USER_FLAG = re.compile(
+    # The flag, not the tail of a longer word; it may follow a literal \n.
+    r'(?:(?<![\w-])|(?<=\\[nrt]))'
+    r'(?:(?:-[A-Za-z0-9]{0,8}[uU]|--(?:proxy-)?user)'
+    r'(?:[ \t]{1,16}|=|\\?["\'][ \t]{0,16},\s{0,16}(?=\\?["\'])'
+    r'|(?=\\?["\'][\w$.@%+-]))'
+    r'|-[uU](?=[A-Za-z0-9$:]))'
+    r'(?!\\?["\']?[0-9]{1,10}:[0-9]{1,10}' + _ARG_END + r')'
+    # user:password inside one pair of quotes.
+    r'(?:\\"[^":\n]{0,256}:' + _NOT_REF + r'([^"\n]{1,4096})'
+    r'|"[^":\n]{0,256}:' + _NOT_REF + r'((?:\\.|[^"\\\n]){1,4096})'
+    r"|\\?'[^':\n]{0,256}:" + _NOT_REF + r"([^'\n]{1,4096})"
+    # No quote around the pair; the user name, the password or both may have
+    # their own. The \"...\" form comes before \\. here, or \\. takes the
+    # opening \" and a JSON-escaped quoted password loses only its first word.
+    r'|(?:\\"[^":\n]{0,256}\\"|"[^":\n]{0,256}"|\'[^\':\n]{0,256}\')?'
+    r'[^\s:"\'`]{0,256}:' + _NOT_REF
+    + r'((?:\\"[^"\n]{1,4096}\\"|"(?:\\.|[^"\\\n]){1,4096}"'
+    r'|\'[^\'\n]{1,4096}\'|\\.|[^\s"\'`\\]){1,4096}))'
+)
+
 PLACEHOLDER = "[REDACTED]"
 
 
@@ -242,8 +292,8 @@ def redact(text: str) -> str:
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, BEARER, SK_DASHED, SUFFIXED and the four vendor key
-    # patterns, URL_PASSWORD's password group, AUTH_BASIC's credential group and
-    # XML_ELEMENT's text group.
+    # patterns, URL_PASSWORD's password group, AUTH_BASIC's credential group,
+    # XML_ELEMENT's text group and USER_FLAG's password group.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -259,6 +309,7 @@ def redact(text: str) -> str:
         + [m.span(1) for m in URL_PASSWORD.finditer(text)]
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
         + [m.span(1) for m in XML_ELEMENT.finditer(text)]
+        + [m.span(m.lastindex) for m in USER_FLAG.finditer(text)]
     )
     merged = []
     for start, end in spans:
