@@ -2952,6 +2952,41 @@ class CredentialTest(LocalServerTest):
         self.assertEqual(json.loads(creds.read_text())["access_token"],
                          "fresh-token")
 
+    def test_failed_write_back_keeps_the_fresh_token_and_removes_the_temp_file(self):
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": "rotated-refresh",
+                                  "expires_in": 3600}
+        # "already gone": the temp file vanishes before the replace fails, so
+        # the cleanup unlink fails too.
+        for name, lose_temp in (("temp file present", ""),
+                                ("temp file already gone", "    os.unlink(src)\n")):
+            with self.subTest(name):
+                creds = self.write_creds()
+                before = creds.read_text()
+                # Python imports sitecustomize at startup, which makes
+                # os.replace fail inside the child. It records what the temp
+                # file held at that moment.
+                inject = pathlib.Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, inject, ignore_errors=True)
+                seen = inject / "seen"
+                (inject / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "def fail(src, dst, **kw):\n"
+                    "    with open(src) as fh, "
+                    f"open({str(seen)!r}, 'w') as out:\n"
+                    "        out.write(fh.read())\n"
+                    f"{lose_temp}"
+                    "    raise OSError('injected')\n"
+                    "os.replace = fail\n")
+                out = self.resolve(PYTHONPATH=str(inject)).stdout
+                self.assertIn('"rotated-refresh"', seen.read_text(),
+                              "the failed write held the new refresh token")
+                self.assertIn("Bearer fresh-token", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(
+                    list(creds.parent.glob(".credentials-*.tmp")), [])
+                self.assertEqual(creds.read_text(), before)
+
     def test_token_with_more_than_a_minute_left_is_not_refreshed(self):
         self.write_creds(expires_at=time.time() + 120, access_token="still-good")
         out = self.resolve().stdout
