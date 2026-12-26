@@ -15,8 +15,9 @@ that covers, and set the variable to `0` if you do not want it.
 
 **Redaction is best-effort.** `plugin/scripts/redact.py` strips common secret
 shapes from both the session digest and the prompt-recall query (bearer tokens,
-the credential in `Authorization: Basic` and `Proxy-Authorization: Basic`
-headers, `api_key=`/`password=` assignments, including quoted
+the credential in `Authorization: Basic`, `Proxy-Authorization: Basic`,
+`Authorization: Token` and `Proxy-Authorization: Token` headers,
+`api_key=`/`password=` assignments, including quoted
 keys such as `"api_key": "..."`, `sk-` keys (including `sk-ant-` and
 `sk-proj-`), `gh*_`, GitHub fine-grained tokens (`github_pat_`), Stripe secret
 and restricted keys (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`), Google API
@@ -37,15 +38,25 @@ quotes and line breaks, are covered too. What is not covered there, and is sent
 in clear: more than 32 backslashes in a row before a quote or line break, which
 JSON nested more than four further levels can reach; quotes written as
 `\u0022`; a password that itself contains a double quote; a secret whose own
-`/` is written `\/`; an escaped tab or line
-break (a typed-out `\t` or `\n`) between a scheme word and what follows it, as
-in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
-`Basic\t<credential>`; and a `<![CDATA[...]]>` section that an escaped line
-break or tab separates from its element's opening tag. This is
+`/` is written `\/`; an XML closing tag whose `/` is written `\/`; an escaped
+tab or line break (a typed-out `\t` or `\n`) between a scheme word and what
+follows it, as in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
+`Basic\t<credential>`; a typed-out `\t` between `-u` and its argument; and a
+`<![CDATA[...]]>` section that an escaped line break or tab separates from its
+element's opening tag. This is
 pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
 parts, and a digit-only value after a suffixed TOKEN name (`TOKEN_PIN_X=123456`).
+So can the credential in a Basic or Token `Authorization` header written another
+way, such as separate name and value fields
+(`{"key": "Authorization", "value": "..."}`, as Postman and HAR exports write
+it), Markdown marks around the header name, a prefixed or backtick string
+(`f"..."`, `b"..."`), a value on the next line, or a value quoted apart from its
+scheme. A Token value with no digit, `=` or inner `:`
+also passes through unless an upper-case letter comes somewhere after a
+lower-case one: only lower-case letters, only upper-case letters and capitals
+first (`ABCdef`) are not caught.
 After `-u` and the other flags above, these can pass through too: a key used as
 the user name with an empty password (`-u mykey:`), an all-digit pair
 (`-u 1234:5678`), a password shaped like a placeholder or variable (`{...}`,

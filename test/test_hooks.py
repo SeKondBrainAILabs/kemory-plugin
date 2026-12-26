@@ -991,6 +991,19 @@ class HookTest(LocalServerTest):
         "Authorization: Basic authentication is weak",
         "Authorization: Basic Authentication is weak",
         "Authorization: Basic YOUR_CREDENTIALS_HERE",
+        # The Token scheme in ordinary sentences, with placeholders, and a value
+        # one character short of the minimum.
+        "Authorization: token expired",
+        "Authorization: Token expired: sign in again",
+        "Authorization: token missing/invalid",
+        "Authorization: Token Authentication is off",
+        "Authorization: Token $API_TOKEN1",
+        "Authorization: Token <token1>",
+        'headers={"Authorization": f"Token {token1}"}',
+        "Authorization: Token {token1}",
+        "Authorization: Token YOUR_TOKEN_HERE",
+        "Authorization: token\nabcdef123456 is the build",
+        "Authorization: Token abc12",
         # XML element names mentioned in a sentence, or that only hold a keyword
         # without ending in it.
         "add a <password> element to settings.xml",
@@ -1038,6 +1051,7 @@ class HookTest(LocalServerTest):
         body = "MIIEpAIBAAKCAQEA" + "q" * 60
         ppk = "\r\n".join(["Private-Lines: 2", self.PPK_LINE, self.PPK_LAST, "end"])
         sk = self.PREFIXED_SK_KEYS[0]
+        hexa = self.TOKEN_SCHEME_VALUE
         cases = [
             ({"password": "hunter22" + "secret"}, "hunter22secret"),
             ({"password": "correct horse " + "battery"}, "battery"),
@@ -1050,6 +1064,14 @@ class HookTest(LocalServerTest):
             ({"m": '{"password": "correct horse ' + 'battery"}'}, "battery"),
             ({"m": 'DB_PASSWORD_PROD="long' + 'password"'}, "longpassword"),
             ({"m": '{"Authorization": "Basic ' + cred + '"}'}, cred),
+            # The header's other spellings: a comma (Java), a space (nginx).
+            ({"m": 'setRequestProperty("Authorization", "Basic ' + cred + '")'},
+             cred),
+            ({"m": 'proxy_set_header Authorization "Basic ' + cred + '";'}, cred),
+            # The Token scheme shares the header pattern.
+            ({"Authorization": "Token " + hexa}, hexa),
+            ({"m": '{"Authorization": "Token ' + hexa + '"}'}, hexa),
+            ({"m": "GET /\r\nAuthorization: Token " + hexa}, hexa),
             # The escape before the name ends in a letter: \n, \t.
             ({"m": "GET /\r\nAuthorization: Basic " + cred}, cred),
             ({"m": "keys:\n" + sk}, sk[-12:]),
@@ -1760,6 +1782,89 @@ class HookTest(LocalServerTest):
         Recorder.posts.clear()
         self.recall(prompt="why does Authorization: Basic " + cred + " get a 401")
         self.assertNotIn(cred, self.searches()[0]["query"])
+
+    # Django REST Framework and GitHub's classic 40-hex tokens use the Token
+    # scheme. Built by concatenation so no complete token literal sits here.
+    TOKEN_SCHEME_VALUE = "9944b09199c6" + "2bcf9418ad84" + "6dd0e4bbdfc6ee4b"
+
+    def test_authorization_token_scheme_is_redacted(self):
+        for header in (f"Authorization: Token {self.TOKEN_SCHEME_VALUE}",
+                       f"-H 'Authorization: token {self.TOKEN_SCHEME_VALUE}'"):
+            with self.subTest(header=header[:22]):
+                content = self._captured(f"curl {header} https://api.example.test/x")
+                self.assertNotIn(self.TOKEN_SCHEME_VALUE, content)
+
+    def test_capture_redacts_authorization_token_in_every_header_form(self):
+        # Only the value goes, so each line comes back with the rest unchanged.
+        hexa = self.TOKEN_SCHEME_VALUE
+        cases = [(line, hexa) for line in (
+            "Authorization: Token " + hexa,
+            "-H 'Authorization: token " + hexa + "'",
+            '{"Authorization": "Token ' + hexa + '"}',
+            # JSON-escaped: a literal backslash before each quote.
+            '{\\"Authorization\\": \\"Token ' + hexa + '\\"}',
+            'conn.setRequestProperty("Authorization", "Token ' + hexa + '")',
+            "Proxy-Authorization: Token " + hexa,
+            'proxy_set_header Authorization "Token ' + hexa + '";',
+            "{'Authorization' => 'Token " + hexa + "'}",
+            "headers['Authorization'] = 'Token " + hexa + "'",
+            "HTTP_AUTHORIZATION=Token " + hexa,
+            "AUTHORIZATION: TOKEN " + hexa,
+        )]
+        # Shapes other than hex: mixed case with no digit, user:password, base64
+        # padding, and the shortest value that goes.
+        cases += [("Authorization: Token " + value, value) for value in (
+            "YnhveTpR" + "VkhzSXZvZUxz",
+            "admin:" + "hunterhunter",
+            "abcdefghijklmnop" + "==",
+            "abc" + "123",
+        )]
+        for line, value in cases:
+            with self.subTest(line=line[:40]):
+                self.assertIn(line.replace(value, "[REDACTED]"), self._captured(line))
+
+    def test_capture_redacts_a_long_authorization_token_whole(self):
+        token = "A1b2C3" * 100 + "tail9"
+        content = self._captured("Authorization: Token " + token)
+        self.assertNotIn("tail9", content)
+        self.assertIn("Authorization: Token [REDACTED]", content)
+
+    def test_prompt_recall_redacts_authorization_token_credentials(self):
+        Recorder.posts.clear()
+        self.recall(prompt="why does Authorization: Token "
+                    + self.TOKEN_SCHEME_VALUE + " get a 401")
+        self.assertIn("Authorization: Token [REDACTED] get a 401",
+                      self.searches()[0]["query"])
+
+    def test_authorization_token_does_not_hide_the_secret_after_it(self):
+        # A keyword assignment after the scheme, or as its value, still goes.
+        for line, value in (
+            ("Authorization: Token " + self.TOKEN_SCHEME_VALUE
+             + " password=" + "hunter2hunter2", "hunter2hunter2"),
+            ("Authorization: Token token=" + "ab:cdefghijkl", "cdefghijkl"),
+        ):
+            with self.subTest(line=line[:40]):
+                self.assertNotIn(value, self._captured(line))
+
+    def test_prompt_recall_auth_token_pattern_is_bounded(self):
+        # Prompts shaped to make the Authorization: Token pattern rescan: runs of
+        # separators, words that only the second lookahead branch accepts, words
+        # that neither branch accepts and one very long word. The synchronous
+        # recall hook has a 10 s timeout.
+        prompts = [
+            ("authorization: token" + " " * 40) * 1900,
+            ("Authorization: Token " + "A" * 255 + "a" * 256 + " ") * 220,
+            ("Authorization: Token " + "a" * 510 + ": ") * 220,
+            "Authorization: Token " + "a" * 115000,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_capture_redacts_bearer_tokens_with_base64_characters(self):
         # Opaque bearer tokens are often standard base64, with '+' and '/'.
