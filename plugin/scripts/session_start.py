@@ -25,7 +25,8 @@ def instruction_only():
 def payload_cwd():
     import json
     import sys
-    print((json.load(sys.stdin).get("cwd") or ""))
+    payload = json.load(sys.stdin)
+    print((payload.get("cwd") or "") if isinstance(payload, dict) else "")
 
 
 def stale_version():
