@@ -23,11 +23,12 @@ and restricted keys (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`), Google API
 keys (`AIza`), GitLab personal access tokens (`glpat-`),
 AWS access key ids, `SECRET…KEY=` assignments such as `AWS_SECRET_ACCESS_KEY=`,
 `PRIVATE_KEY=`, `ACCESS_KEY=` and `AccountKey=`, upper-case names with a
-suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`, and the
+suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`, the
 password in
-`scheme://user:pass@host` URLs, and the text of XML elements whose names end in
+`scheme://user:pass@host` URLs, the text of XML elements whose names end in
 such a keyword, such as `<password>...</password>` or
-`<apiToken>...</apiToken>`) before upload, and replaces whole PEM, OpenSSH
+`<apiToken>...</apiToken>`, and the password in `-u`/`--user user:password`
+arguments, including `-U` and `--proxy-user`) before upload, and replaces whole PEM, OpenSSH
 and PGP private-key blocks, from the BEGIN line to the END line, and the
 private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
 `Private-MAC` line (a `.ppk` file has no BEGIN line). This is
@@ -35,6 +36,11 @@ pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
 parts, and a digit-only value after a suffixed TOKEN name (`TOKEN_PIN_X=123456`).
+After `-u` and the other flags above, these can pass through too: a key used as
+the user name with an empty password (`-u mykey:`), an all-digit pair
+(`-u 1234:5678`), a password shaped like a placeholder or variable (`{...}`,
+`<...>`, `${...`, `$(...`, `$UPPER_CASE`), and a user name or password with
+unusual quoting or backslash escapes.
 If you work with sensitive material, leave capture disabled.
 
 **Local state.** The files the plugin writes under `~/.kemory/`, and what each
