@@ -503,6 +503,30 @@ class HookTest(LocalServerTest):
                 self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
                 self.assertEqual(Recorder.posts, [])
 
+    def test_sending_programs_exit_cleanly_on_a_payload_that_is_not_an_object(self):
+        for hook in self.sending_hook_payloads():
+            for payload in ("[]", "null"):
+                with self.subTest(hook=hook, payload=payload):
+                    r = self.run_sending_program(hook, payload, "X-API-Key: k")
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                    self.assertEqual(Recorder.posts, [])
+
+    def test_local_programs_exit_cleanly_on_a_payload_that_is_not_an_object(self):
+        programs = (
+            (["store_nudge.py"], ""),
+            (["rate_reminder.py"], "unknown 0\n"),
+            (["session_start.py", "payload-cwd"], "\n"),
+        )
+        for (name, *args), expected in programs:
+            for payload in ("[]", "null", '"text"', "1"):
+                with self.subTest(program=name, payload=payload):
+                    r = run_with_timeout(
+                        [sys.executable, str(SCRIPTS / name), *args],
+                        input=payload, text=True, capture_output=True,
+                        env=self.env(KEMORY_SCRIPT_DIR=str(SCRIPTS), HOOK_INPUT=payload,
+                                     PYTHONDONTWRITEBYTECODE="1"))
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, expected, ""))
+
     def test_sending_programs_send_nothing_with_an_empty_credential(self):
         for hook, payload in self.sending_hook_payloads().items():
             with self.subTest(hook=hook):
