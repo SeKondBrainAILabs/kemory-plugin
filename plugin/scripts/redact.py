@@ -151,7 +151,8 @@ _VALUE = r'(?:"[^"\n]{6,256}"|\'[^\'\n]{6,256}\'|["\']?[^\s"\',;}]{6,})'
 # logged text has its own quotes. DEEP_SECRET and DEEP_SUFFIXED are their own
 # patterns, unioned in redact(): widened inside SECRET, the separator let an
 # escaped name earlier on a line swallow a later password= and leak its value.
-_DEEP_WS = r'(?:\s|\\{1,32}[nrt]){0,256}'
+_DEEP_SPACE = r'(?:\s|\\{1,32}[nrt])'
+_DEEP_WS = _DEEP_SPACE + r'{0,256}'
 _DEEP_SEP = (
     r'\\{0,32}["\']?' + _DEEP_WS + r'[:=]>?' + _DEEP_WS + r'\\{0,32}'
 )
@@ -239,20 +240,23 @@ AUTH_TOKEN = re.compile(
 # settings.xml, Tomcat and .NET configs), where no ':' or '=' follows the
 # keyword. Its own pattern, not a branch of SECRET, and only group 1, the text,
 # is redacted, so the tags stay readable. A closing tag with such a name must
-# follow ('<\/' in JSON too), so prose that mentions <password> stays.
+# follow, so prose that mentions <password> stays. For XML inside JSON strings,
+# whitespace in the tags and around CDATA may be an escaped line break or tab,
+# and the closing '/' may have up to 32 backslashes before it (see _DEEP_SEP).
 # Not matched: a plain value under 6 or over 16384 characters; CDATA under 6 or
 # over 1000 characters; an element with no closing tag; a value next to a child
 # element or comment (<password><value>..</value></password>); HTML-escaped tags
 # (&lt;password&gt;); a '<' inside an attribute, or attributes over 512
 # characters; a name held in an attribute or sibling element
 # (<add key="DbPassword" value=".."/>).
-# Every quantifier is bounded. No \s* goes before the plain value: whitespace
-# matches both, so a long run of spaces would be quadratic.
+# Every quantifier is bounded. No whitespace run goes before the plain value:
+# whitespace matches both, so a long run of spaces would be quadratic.
 _XML_NAME = r'[\w.:-]{0,64}' + _KEYWORD
 XML_ELEMENT = re.compile(
-    r'(?i)<' + _XML_NAME + r'(?:\s[^<>]{0,512})?>'
-    r'(\s{0,64}<!\[CDATA\[[\s\S]{6,1000}?\]\]>\s{0,64}|[^<]{6,16384})'
-    r'(?=<\\?/' + _XML_NAME + r'\s{0,64}>)'
+    r'(?i)<' + _XML_NAME + r'(?:' + _DEEP_SPACE + r'[^<>]{0,512})?>'
+    r'(' + _DEEP_SPACE + r'{0,64}<!\[CDATA\[[\s\S]{6,1000}?\]\]>'
+    + _DEEP_SPACE + r'{0,64}|[^<]{6,16384})'
+    r'(?=<\\{0,32}/' + _XML_NAME + _DEEP_SPACE + r'{0,64}>)'
 )
 
 # The password in a user:password argument of -u, -U, --user or --proxy-user
@@ -320,9 +324,7 @@ def _user_flag(esc, opt, gap):
 
 
 USER_FLAG = _user_flag(r'\\', r'\\?', r'\s{0,16}')
-DEEP_USER_FLAG = _user_flag(
-    r'\\{1,32}', r'\\{0,32}', r'(?:\s|\\{1,32}[nrt]){0,16}'
-)
+DEEP_USER_FLAG = _user_flag(r'\\{1,32}', r'\\{0,32}', _DEEP_SPACE + r'{0,16}')
 
 PLACEHOLDER = "[REDACTED]"
 

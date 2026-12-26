@@ -1987,6 +1987,64 @@ class HookTest(LocalServerTest):
                     f"config: <{name}>[REDACTED]</{name}>",
                     self._captured(f"config: <{name}>{value}</{name}>"))
 
+    def test_capture_redacts_xml_elements_with_escaped_line_breaks(self):
+        # XML pasted inside a JSON string: the line break in the start tag, or
+        # around a CDATA section, is a typed-out \n, not a real one.
+        value = "S3cret" + "Passw0rd"
+        elements = {
+            "attribute on the next line":
+                '<password\n enc="x">' + value + "</password>",
+            "attribute after a tab":
+                '<password\tenc="x">' + value + "</password>",
+            "CDATA on its own line":
+                "<password>\n<![CDATA[" + value + "]]>\n</password>",
+            "line break before CDATA only":
+                "<password>\n<![CDATA[" + value + "]]></password>",
+            "line break after CDATA only":
+                "<password><![CDATA[" + value + "]]>\n</password>",
+        }
+        for name, element in elements.items():
+            with self.subTest(case=name, text="real line break"):
+                self.assertNotIn(value, self._captured("config: " + element))
+            text = json.dumps({"m": element})
+            for depth in range(5):
+                with self.subTest(case=name, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_capture_redacts_xml_elements_with_escaped_closing_tags(self):
+        value = "S3cret" + "Passw0rd"
+        elements = {
+            "line break in the closing tag":
+                json.dumps({"m": "<password>" + value + "</password\n>"}),
+            "escaped slash in the closing tag":
+                '{"m": "<password>' + value + '<\\/password>"}',
+        }
+        for name, text in elements.items():
+            for depth in range(5):
+                with self.subTest(case=name, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_xml_element_redaction_keeps_escaped_tags(self):
+        value = "S3cret" + "Passw0rd"
+        cases = [
+            ('{"m": "<password\\n enc=\\"x\\">' + value + '</password>"}',
+             '{"m": "<password\\n enc=\\"x\\">[REDACTED]</password>"}'),
+        ]
+        for text, expected in cases:
+            self.assertIn("log: " + expected, self._captured("log: " + text))
+
+    def test_xml_names_before_an_escaped_line_break_stay(self):
+        for line in ("the <password\\n> goes inside <server>, before </server>",
+                     "form: <password\\n>abc12</password>"):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
     def test_xml_element_minimum_length_is_six(self):
         self.assertIn("config: <password>[REDACTED]</password>",
                       self._captured("config: <password>abc123</password>"))
@@ -2012,6 +2070,12 @@ class HookTest(LocalServerTest):
             "<password " * 11000,
             "<password>" + " " * 110000 + "x",
             ("<" + "secret-" * 13) * 1290,
+            # The same with typed-out line breaks and runs of backslashes.
+            "<password\\n " * 8000,
+            ("<password>" + "\\n" * 64) * 500,
+            ("<password><![CDATA[aaaaaa]]>" + "\\n" * 20) * 1100,
+            ("<password>aaaaaa</password" + "\\n" * 64) * 450,
+            ("<password" + "\\" * 32) * 1400,
         ]
         for prompt in prompts:
             with self.subTest(prompt=prompt[:30], length=len(prompt)):
