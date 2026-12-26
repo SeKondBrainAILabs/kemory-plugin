@@ -38,12 +38,10 @@ quotes and line breaks, are covered too. What is not covered there, and is sent
 in clear: more than 32 backslashes in a row before a quote or line break, which
 JSON nested more than four further levels can reach; quotes written as
 `\u0022`; a password that itself contains a double quote; a secret whose own
-`/` is written `\/`; an XML closing tag whose `/` is written `\/`; an escaped
+`/` is written `\/`; an escaped
 tab or line break (a typed-out `\t` or `\n`) between a scheme word and what
 follows it, as in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
-`Basic\t<credential>`; a typed-out `\t` between `-u` and its argument; and a
-`<![CDATA[...]]>` section that an escaped line break or tab separates from its
-element's opening tag. This is
+`Basic\t<credential>`; and a typed-out `\t` between `-u` and its argument. This is
 pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
