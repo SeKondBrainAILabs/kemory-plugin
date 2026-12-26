@@ -1012,6 +1012,10 @@ class HookTest(LocalServerTest):
         "config: <maxTokens>4096000</maxTokens>",
         "form: <label>Password required</label>",
         "staff: <secretary>Jane Smithson</secretary>",
+        # The names of secrets in JSON nested in JSON, with no value to redact.
+        '{\\\\\\"token\\\\\\": null}',
+        '{\\\\\\"TOKEN_COUNT\\\\\\": 123456}',
+        'the \\\\\\"password\\\\\\" field is required',
     ]
 
     def _captured(self, line):
@@ -1029,6 +1033,107 @@ class HookTest(LocalServerTest):
         for s in self.SECRETS:
             with self.subTest(secret=s):
                 self.assertIn("[REDACTED]", self._captured(s))
+
+    # JSON inside a JSON string inside a prompt (a pasted log line whose body
+    # is itself JSON) escapes each quote as \\\".
+    DOUBLE_ESCAPED = ('the log line was {"msg": "{\\"body\\": \\"{\\\\\\"password'
+                      '\\\\\\": \\\\\\"hunter22secret\\\\\\"}\\"}"}')
+
+    def test_capture_redacts_a_double_escaped_json_password(self):
+        self.assertNotIn("hunter22secret", self._captured(self.DOUBLE_ESCAPED))
+
+    def test_prompt_recall_redacts_a_double_escaped_json_password(self):
+        self.recall(prompt=self.DOUBLE_ESCAPED + ", why does login fail")
+        self.assertNotIn("hunter22secret", self.searches()[0]["query"])
+
+    def test_capture_redacts_nested_json_secrets_at_every_depth(self):
+        cred = "YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ="
+        body = "MIIEpAIBAAKCAQEA" + "q" * 60
+        ppk = "\r\n".join(["Private-Lines: 2", self.PPK_LINE, self.PPK_LAST, "end"])
+        sk = self.PREFIXED_SK_KEYS[0]
+        hexa = self.TOKEN_SCHEME_VALUE
+        cases = [
+            ({"password": "hunter22" + "secret"}, "hunter22secret"),
+            ({"password": "correct horse " + "battery"}, "battery"),
+            ({"DB_PASSWORD_PROD": "long" + "password"}, "longpassword"),
+            ({"Authorization": "Basic " + cred}, cred),
+            ({"key": "-----BEGIN RSA " + "PRIVATE KEY-----\n" + body}, body),
+            ({"ppk": ppk}, self.PPK_LAST),
+            # The message has quotes of its own: one more level of escaping.
+            ({"m": 'password="hunter22' + 'secret"'}, "hunter22secret"),
+            ({"m": '{"password": "correct horse ' + 'battery"}'}, "battery"),
+            ({"m": 'DB_PASSWORD_PROD="long' + 'password"'}, "longpassword"),
+            ({"m": '{"Authorization": "Basic ' + cred + '"}'}, cred),
+            # The header's other spellings: a comma (Java), a space (nginx).
+            ({"m": 'setRequestProperty("Authorization", "Basic ' + cred + '")'},
+             cred),
+            ({"m": 'proxy_set_header Authorization "Basic ' + cred + '";'}, cred),
+            # The Token scheme shares the header pattern.
+            ({"Authorization": "Token " + hexa}, hexa),
+            ({"m": '{"Authorization": "Token ' + hexa + '"}'}, hexa),
+            ({"m": "GET /\r\nAuthorization: Token " + hexa}, hexa),
+            # The escape before the name ends in a letter: \n, \t.
+            ({"m": "GET /\r\nAuthorization: Basic " + cred}, cred),
+            ({"m": "keys:\n" + sk}, sk[-12:]),
+            ({"m": "keys:\t" + sk}, sk[-12:]),
+            # A line break and an indent between the separator and the value.
+            ({"m": "password:\n  hunter22" + "secret"}, "hunter22secret"),
+            ({"m": "DB_PASSWORD_PROD:\r\n    long" + "password"}, "longpassword"),
+        ]
+        for obj, value in cases:
+            text = json.dumps(obj)
+            for depth in range(5):
+                with self.subTest(case=text[:30], depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_capture_redacts_every_secret_table_row_in_nested_json(self):
+        # Each row is redacted as plain text; the same row after a line break in
+        # a JSON string must be too, one level deep and three.
+        rows = (self.QUOTED_KEY_SECRETS + self.FAT_ARROW_SECRETS
+                + self.ENV_AND_URL_SECRETS + self.SUFFIXED_NAMES
+                + [(k, k[-12:]) for k in self.VENDOR_KEYS + self.PREFIXED_SK_KEYS])
+        for line, value in rows:
+            once = json.dumps({"msg": "log\n" + line})
+            for text in (once, json.dumps([json.dumps([once])])):
+                with self.subTest(text=text[:60]):
+                    self.assertNotIn(value, self._captured(text))
+
+    def test_capture_escaped_name_does_not_hide_the_assignment_after_it(self):
+        content = self._captured(
+            '\\\\\\"token\\\\\\": \\\\\\"abc... password="hunter22 ' + 'secret"')
+        self.assertNotIn("hunter22", content)
+
+    def test_prompt_recall_nested_escape_patterns_are_bounded(self):
+        # Long runs of backslashes and escaped line breaks around each name. The
+        # synchronous recall hook has a 10 s timeout, and its payload must stay
+        # under 128 KiB: JSON doubles every backslash.
+        bs = "\\"
+        prompts = [
+            bs * 55000,
+            ("password" + bs * 31) * 1600,
+            "password:" + bs * 55000,
+            ("password" + bs * 31 + '"' + " " * 40) * 950,
+            ("PASSWORD_A" + bs * 31) * 1550,
+            ("password" + (bs + "n") * 250) * 145,
+            ("password:" + (bs + "n") * 250 + '"a" ') * 140,
+            ("password:" + (bs * 31 + "n") * 250 + '"a" ') * 7,
+            ("PASSWORD_A:" + " " * 255 + '"a" ') * 400,
+            (bs + "nsk-") * 18000,
+            ("authorization" + bs * 31 + '":' + " " * 16 + bs * 31 + '"') * 700,
+            "-----BEGIN RSA " + "PRIVATE KEY-----" + (bs * 31 + "n") * 1800,
+            "Private-Lines: 999 " + (bs * 31 + "n") * 1800,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_prose_is_not_redacted(self):
         # Developer conversation says "token" and "secret" constantly; redacting
@@ -1380,6 +1485,41 @@ class HookTest(LocalServerTest):
                 self.assertEqual(leaked, [])
                 self.assertEqual(content.count("[REDACTED]"), len(chunk))
 
+    def test_capture_redacts_user_flag_passwords_in_nested_json(self):
+        # Each further JSON level adds backslashes before the argument's own
+        # quotes: 31 of them at the fourth.
+        argv = ["curl", "-u", "admin:S3cretPassw0rd"]
+        lines = (
+            'curl -u "admin:S3cretPassw0rd" x',
+            'curl -u "admin":"S3cretPassw0rd" x',
+            'curl -u"admin:S3cretPassw0rd" x',
+            'curl --user="admin:my pass S3cretPassw0rd" x',
+            'curl -u admin:"my S3cretPassw0rd" x',
+            json.dumps(argv),
+            json.dumps(argv, indent=2),
+        )
+        for line in lines:
+            text = json.dumps({"m": line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn("S3cretPassw0rd", content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_user_flag_references_in_nested_json_are_left_alone(self):
+        for line in (
+            'curl -u "$USER:$PASS" x',
+            'curl -u "$USER":"$PASS" x',
+            'docker run --user "1000:1000" img',
+            'curl -u "admin" https://x.test:8443',
+        ):
+            text = json.dumps({"m": line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    self.assertIn(text, self._captured("log: " + text))
+                text = json.dumps({"msg": text})
+
     def test_user_flag_without_a_password_is_left_alone(self):
         # No password: a bare or empty user, a uid:gid pair, a URL, a variable
         # or placeholder, and text that only names the flag.
@@ -1435,6 +1575,12 @@ class HookTest(LocalServerTest):
             '-u "' + "a" * 250 + '" ',
             r"-u a:\"b ",
             "-u$",
+            # Long backslash and escaped-line-break runs, as in nested JSON.
+            "-u " + "\\" * 32 + " ",
+            "-u " + "\\" * 31 + '"a ',
+            "-u " + "\\" * 31 + '"' + "a" * 200 + "\\" * 31 + '" ',
+            '"-u", ' + "\\n" * 16,
+            "-u a:" + "\\" * 31 + '"b ',
         ):
             prompt = unit * (110_000 // (len(json.dumps(unit)) - 2))
             with self.subTest(unit=unit[:30]):

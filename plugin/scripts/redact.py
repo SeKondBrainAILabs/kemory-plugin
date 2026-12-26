@@ -55,12 +55,13 @@ BEARER = re.compile(r'(?i)bearer\s+[\w.~+/=-]{8,}')
 # so a prompt full of unterminated headers cannot stall the synchronous
 # prompt-recall hook. With no END line (a truncated paste) it takes the base64
 # runs and PEM/PGP header lines that follow, separated by whitespace or a literal
-# backslash-n from a JSON-escaped key, and stops at anything else. The header
-# names are listed on purpose: a general `Name:` would eat ordinary lines.
+# backslash-r/n from a JSON-escaped key (up to 32 backslashes, see _DEEP_SEP),
+# and stops at anything else. The header names are listed on purpose: a general
+# `Name:` would eat ordinary lines.
 KEY = re.compile(
     r'(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
     r'(?:[\s\S]{0,16384}?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----'
-    r'|(?:(?:\s|\\[rn])+(?:[A-Za-z0-9+/=]{16,}'
+    r'|(?:(?:\s|\\{1,32}[rn])+(?:[A-Za-z0-9+/=]{16,}'
     r'|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\n]*))*)'
 )
 
@@ -68,11 +69,11 @@ KEY = re.compile(
 # The file states the body's length, so this pass takes the header, the next N
 # lines whatever their prefix (indent, '> ', '- ', '// ', line numbers), and the
 # Private-MAC (Private-Hash in v1) line if it follows. A line break is CR, LF,
-# CRLF or a single- or double-escaped backslash-r/n (JSON in a prompt, JSON in
-# JSON). Up to 8 blank lines (spaces or tabs only) after a break are part of it,
-# so a double-spaced paste does not spend the count on blank lines and leave the
-# last body lines and the MAC in clear. The public lines, Comment and Argon2
-# headers are not secret and stay.
+# CRLF or a backslash-r/n escaped with up to 32 backslashes (JSON nested in
+# JSON, see _DEEP_SEP). Up to 8 blank lines (spaces or tabs only) after a break
+# are part of it, so a double-spaced paste does not spend the count on blank
+# lines and leave the last body lines and the MAC in clear. The public lines,
+# Comment and Argon2 headers are not secret and stay.
 # Each search starts where the last stopped, so every character is scanned once
 # and a prompt full of headers cannot stall the synchronous recall hook.
 # Limits:
@@ -81,7 +82,7 @@ KEY = re.compile(
 # - a blank line that holds a prefix ('>' in a quoted reply) is a line;
 # - a paste cut off mid-body, or prose saying 'Private-Lines: N', loses the rest
 #   of that line and the next N lines (or the rest of the text).
-_PPK_EOL = r'(?:\r?\n|(?:\\{1,2}r)?\\{1,2}n|\\{1,2}r|\r)'
+_PPK_EOL = r'(?:\r?\n|(?:\\{1,32}r)?\\{1,32}n|\\{1,32}r|\r)'
 _PPK_BREAKS = _PPK_EOL + r'(?:[ \t]{0,64}' + _PPK_EOL + r'){0,8}'
 PPK_HEADER = re.compile(r'(?i)Private-Lines:[ \t]*(\d{1,3})\b')
 PPK_BREAK = re.compile(_PPK_BREAKS)
@@ -89,13 +90,18 @@ PPK_MAC = re.compile(
     r'(?i)' + _PPK_BREAKS + r'[^\r\n]{0,64}?Private-(?:MAC|Hash):[ \t]*[0-9a-f]{0,128}'
 )
 
+# The end of an escape: \n, \r, \t or \uXXXX from JSON, or a percent-escape
+# (%3D, %3d). Its last character can be a letter, so \b or (?<![a-z]) alone
+# refuses a name that follows it.
+_AFTER_ESCAPE = r'(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2})'
+
 # Anthropic and OpenAI project and service keys have dashes and underscores
 # after sk-, where SECRET's sk- branch stops. This is its own pattern and
 # redact() takes the union of both patterns' matches: as a branch inside
 # SECRET it won the leftmost match and swallowed a following password=/token=,
 # JWT or PEM header, leaking the value. The \b keeps words like task-... and
-# disk-... from matching.
-SK_DASHED = re.compile(r'(?i)\bsk-[A-Za-z0-9_-]{16,}')
+# disk-... from matching; the key still matches right after an escape.
+SK_DASHED = re.compile(r'(?i)(?:\b|' + _AFTER_ESCAPE + r')sk-[A-Za-z0-9_-]{16,}')
 
 # Vendor key shapes with a fixed prefix. Each is its own pattern, unioned in
 # redact(), and not a branch of SECRET: SECRET is case-insensitive, and a branch
@@ -110,10 +116,9 @@ GITHUB_PAT = re.compile(r'github_pat_[A-Za-z0-9]{16,}_[A-Za-z0-9]{32,}')
 
 # A Stripe secret or restricted key, live or test. No lowercase letter may sit
 # right before it, so risk_test_... and task_test_... identifiers stay. The key
-# still matches after a JSON escape (\n, \r, \t, \uXXXX) or a percent-escape
-# (%3D, %3d), whose last character can be a lowercase letter.
+# still matches right after an escape (see _AFTER_ESCAPE).
 STRIPE_KEY = re.compile(
-    r'(?:(?<![a-z])|(?<=\\[nrt])|(?<=\\u[0-9A-Fa-f]{4})|(?<=%[0-9A-Fa-f]{2}))'
+    r'(?:(?<![a-z])|' + _AFTER_ESCAPE + r')'
     r'[sr]k_(?:live|test)_[A-Za-z0-9]{20,}'
 )
 
@@ -136,16 +141,34 @@ GITLAB_PAT = re.compile(r'glpat-[A-Za-z0-9_.-]{20,}')
 # DB_PASSWORD_PROD=12345678 is redacted, and so is SECRET_TOKEN_COUNT=123456,
 # by its SECRET keyword. Names with more than 6 suffix parts are not matched:
 # every quantifier is capped so the synchronous prompt-recall hook stays fast.
-# The separator and value tail are SECRET's.
+# The separator and value tail are SECRET's; DEEP_SUFFIXED takes _DEEP_SEP.
 _SUFFIX = r'(?:[0-9]{1,4}(?:_[A-Z0-9]{1,16}){0,6}|(?:_[A-Z0-9]{1,16}){1,6})'
 _SEP = r'\\?["\']?\s*[:=]>?\s*\\?'
 _VALUE = r'(?:"[^"\n]{6,256}"|\'[^\'\n]{6,256}\'|["\']?[^\s"\',;}]{6,})'
-SUFFIXED = re.compile(
-    r'(?:API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)' + _SUFFIX + _SEP
-    + r'(?![0-9]{1,64}(?![^\s"\',;}]))' + _VALUE
-    + r'|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD'
-    r'|PASSWD|PWD)' + _SUFFIX + _SEP + _VALUE
+# The separator of JSON nested inside JSON strings: each level adds backslashes
+# before a quote, and a line break or tab shows as \n, \r or \t. The cap is 32
+# because a quote has 1, 3, 7, 15 and 31 backslashes at levels 0 to 4 when the
+# logged text has its own quotes. DEEP_SECRET and DEEP_SUFFIXED are their own
+# patterns, unioned in redact(): widened inside SECRET, the separator let an
+# escaped name earlier on a line swallow a later password= and leak its value.
+_DEEP_WS = r'(?:\s|\\{1,32}[nrt]){0,256}'
+_DEEP_SEP = (
+    r'\\{0,32}["\']?' + _DEEP_WS + r'[:=]>?' + _DEEP_WS + r'\\{0,32}'
 )
+
+
+def _suffixed(sep):
+    return re.compile(
+        r'(?:API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)' + _SUFFIX + sep
+        + r'(?![0-9]{1,64}(?![^\s"\',;}]))' + _VALUE
+        + r'|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD'
+        r'|PASSWD|PWD)' + _SUFFIX + sep + _VALUE
+    )
+
+
+SUFFIXED = _suffixed(_SEP)
+DEEP_SUFFIXED = _suffixed(_DEEP_SEP)
+DEEP_SECRET = re.compile(r'(?i)' + _KEYWORD + _DEEP_SEP + _VALUE)
 
 # The password in scheme://user:password@host. Only group 1 is redacted, so the
 # user and host stay readable: Python's lookbehind must be fixed-width, and a
@@ -163,15 +186,17 @@ URL_PASSWORD = re.compile(
 # An Authorization header up to its scheme word, shared by AUTH_BASIC and
 # AUTH_TOKEN so both accept the same spellings.
 # (?<![a-z]) instead of \b lets HTTP_AUTHORIZATION and PROXY_AUTHORIZATION
-# (WSGI/CGI env, Django request.META, PHP $_SERVER) match. The separator accepts
+# (WSGI/CGI env, Django request.META, PHP $_SERVER) match, and the name also
+# matches right after an escape. A quote may have up to 32 backslashes before it
+# (JSON nested in JSON, see _DEEP_SEP). The separator accepts
 # ':', '=', '=>' (Ruby/PHP), an optional ']' after a quoted subscript
 # (headers['Authorization'] =), ',' after a quoted name (Java
 # setRequestProperty) and whitespace before a quote (nginx proxy_set_header,
 # Apache RequestHeader). Whitespace is [ \t] so a match never crosses a line.
 _AUTH_HEADER = (
-    r'(?i)(?<![a-z])authorization'
-    r'(?:\\?["\']?\]?[ \t]{0,16}[:=]>?|\\?["\'][ \t]{0,16},|[ \t]{1,16}(?=\\?["\']))'
-    r'[ \t]{0,16}\\?["\']?'
+    r'(?i)(?:(?<![a-z])|' + _AFTER_ESCAPE + r')authorization'
+    r'(?:\\{0,32}["\']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["\'][ \t]{0,16},|[ \t]{1,16}(?=\\{0,32}["\']))'
+    r'[ \t]{0,16}\\{0,32}["\']?'
 )
 
 # The credential in an Authorization: Basic header (base64 of user:password).
@@ -245,6 +270,10 @@ XML_ELEMENT = re.compile(
 # quantifier is bounded: redact() runs on the whole raw prompt in the
 # synchronous prompt-recall hook.
 #
+# DEEP_USER_FLAG is the same pattern for JSON nested in JSON (see _DEEP_SEP):
+# up to 32 backslashes before the argument's quotes, and escaped line breaks in
+# a list. redact() takes the union, so USER_FLAG's matches stay as they are.
+#
 # Any command's -u counts, so the text after the first ':' also goes from
 # harmless values such as docker's -u node:node or rsync -avu host:/path.
 # Best-effort, these still pass: a key as the user name with an empty password,
@@ -254,30 +283,45 @@ XML_ELEMENT = re.compile(
 # letters before the u, a user name over 256 characters and the part of a
 # password past 4096.
 _ARG_END = r'(?![^\s"\'`\\])'
-_NOT_REF = (
-    r'(?!//|\\?["\']?(?:\$[({]'
-    r'|(?:\$[A-Z_][A-Z0-9_]{0,63}|<[^<>\s]{1,64}>|\{[^{}\s]{1,64}\})'
-    + _ARG_END + r'))'
-)
-USER_FLAG = re.compile(
-    # The flag, not the tail of a longer word; it may follow a literal \n.
-    r'(?:(?<![\w-])|(?<=\\[nrt]))'
-    r'(?:(?:-[A-Za-z0-9]{0,8}[uU]|--(?:proxy-)?user)'
-    r'(?:[ \t]{1,16}|=|\\?["\'][ \t]{0,16},\s{0,16}(?=\\?["\'])'
-    r'|(?=\\?["\'][\w$.@%+-]))'
-    r'|-[uU](?=[A-Za-z0-9$:]))'
-    r'(?!\\?["\']?[0-9]{1,10}:[0-9]{1,10}' + _ARG_END + r')'
-    # user:password inside one pair of quotes.
-    r'(?:\\"[^":\n]{0,256}:' + _NOT_REF + r'([^"\n]{1,4096})'
-    r'|"[^":\n]{0,256}:' + _NOT_REF + r'((?:\\.|[^"\\\n]){1,4096})'
-    r"|\\?'[^':\n]{0,256}:" + _NOT_REF + r"([^'\n]{1,4096})"
-    # No quote around the pair; the user name, the password or both may have
-    # their own. The \"...\" form comes before \\. here, or \\. takes the
-    # opening \" and a JSON-escaped quoted password loses only its first word.
-    r'|(?:\\"[^":\n]{0,256}\\"|"[^":\n]{0,256}"|\'[^\':\n]{0,256}\')?'
-    r'[^\s:"\'`]{0,256}:' + _NOT_REF
-    + r'((?:\\"[^"\n]{1,4096}\\"|"(?:\\.|[^"\\\n]){1,4096}"'
-    r'|\'[^\'\n]{1,4096}\'|\\.|[^\s"\'`\\]){1,4096}))'
+
+
+# esc: the backslashes an escaped double quote must have; opt: the ones a quote
+# may have; gap: the space after a comma in an argument list.
+def _user_flag(esc, opt, gap):
+    not_ref = (
+        r'(?!//|' + opt + r'["\']?(?:\$[({]'
+        r'|(?:\$[A-Z_][A-Z0-9_]{0,63}|<[^<>\s]{1,64}>|\{[^{}\s]{1,64}\})'
+        + _ARG_END + r'))'
+    )
+    return re.compile(
+        # The flag, not the tail of a longer word; it may follow a literal \n.
+        r'(?:(?<![\w-])|(?<=\\[nrt]))'
+        r'(?:(?:-[A-Za-z0-9]{0,8}[uU]|--(?:proxy-)?user)'
+        r'(?:[ \t]{1,16}|=|' + opt + r'["\'][ \t]{0,16},' + gap
+        + r'(?=' + opt + r'["\'])'
+        r'|(?=' + opt + r'["\'][\w$.@%+-]))'
+        r'|-[uU](?=[A-Za-z0-9$:]))'
+        r'(?!' + opt + r'["\']?[0-9]{1,10}:[0-9]{1,10}' + _ARG_END + r')'
+        # user:password inside one pair of quotes.
+        r'(?:' + esc + r'"[^":\n]{0,256}:' + not_ref + r'([^"\n]{1,4096})'
+        r'|"[^":\n]{0,256}:' + not_ref + r'((?:\\.|[^"\\\n]){1,4096})'
+        r"|\\?'[^':\n]{0,256}:" + not_ref + r"([^'\n]{1,4096})"
+        # No quote around the pair; the user name, the password or both may have
+        # their own. The \"...\" form comes before \\. here, or \\. takes the
+        # opening \" and a JSON-escaped quoted password loses only its first
+        # word. The password's own \" keeps one backslash at any depth: \\.
+        # takes the others in pairs.
+        r'|(?:' + esc + r'"[^":\n]{0,256}' + esc + r'"'
+        r'|"[^":\n]{0,256}"|\'[^\':\n]{0,256}\')?'
+        r'[^\s:"\'`]{0,256}:' + not_ref
+        + r'((?:\\"[^"\n]{1,4096}\\"|"(?:\\.|[^"\\\n]){1,4096}"'
+        r'|\'[^\'\n]{1,4096}\'|\\.|[^\s"\'`\\]){1,4096}))'
+    )
+
+
+USER_FLAG = _user_flag(r'\\', r'\\?', r'\s{0,16}')
+DEEP_USER_FLAG = _user_flag(
+    r'\\{1,32}', r'\\{0,32}', r'(?:\s|\\{1,32}[nrt]){0,16}'
 )
 
 PLACEHOLDER = "[REDACTED]"
@@ -313,10 +357,10 @@ def redact(text: str) -> str:
     """Replace credential-shaped substrings with a placeholder."""
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
-    # matches of SECRET, BEARER, SK_DASHED, SUFFIXED and the four vendor key
-    # patterns, URL_PASSWORD's password group, the credential groups of
-    # AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and USER_FLAG's
-    # password group.
+    # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED
+    # and the four vendor key patterns, URL_PASSWORD's password group, the
+    # credential groups of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group
+    # and the password group of USER_FLAG and DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -324,8 +368,8 @@ def redact(text: str) -> str:
         [
             m.span()
             for pattern in (
-                SECRET, BEARER, SK_DASHED, SUFFIXED, GITHUB_PAT, STRIPE_KEY,
-                GOOGLE_API_KEY, GITLAB_PAT,
+                SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
+                GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY, GITLAB_PAT,
             )
             for m in pattern.finditer(text)
         ]
@@ -333,7 +377,11 @@ def redact(text: str) -> str:
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
         + [m.span(1) for m in AUTH_TOKEN.finditer(text)]
         + [m.span(1) for m in XML_ELEMENT.finditer(text)]
-        + [m.span(m.lastindex) for m in USER_FLAG.finditer(text)]
+        + [
+            m.span(m.lastindex)
+            for pattern in (USER_FLAG, DEEP_USER_FLAG)
+            for m in pattern.finditer(text)
+        ]
     )
     merged = []
     for start, end in spans:

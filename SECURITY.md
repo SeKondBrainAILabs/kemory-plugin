@@ -32,7 +32,18 @@ such a keyword, such as `<password>...</password>` or
 arguments, including `-U` and `--proxy-user`) before upload, and replaces whole PEM, OpenSSH
 and PGP private-key blocks, from the BEGIN line to the END line, and the
 private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
-`Private-MAC` line (a `.ppk` file has no BEGIN line). This is
+`Private-MAC` line (a `.ppk` file has no BEGIN line). Secrets in JSON nested
+inside JSON strings (a pasted log line), where backslash escapes stand for the
+quotes and line breaks, are covered too. What is not covered there, and is sent
+in clear: more than 32 backslashes in a row before a quote or line break, which
+JSON nested more than four further levels can reach; quotes written as
+`\u0022`; a password that itself contains a double quote; a secret whose own
+`/` is written `\/`; an XML closing tag whose `/` is written `\/`; an escaped
+tab or line break (a typed-out `\t` or `\n`) between a scheme word and what
+follows it, as in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
+`Basic\t<credential>`; a typed-out `\t` between `-u` and its argument; and a
+`<![CDATA[...]]>` section that an escaped line break or tab separates from its
+element's opening tag. This is
 pattern-matching, not a guarantee — a novel or unusual secret format can pass
 through, and so can a URL password that contains an unencoded `/`, `?` or `#`,
 a lower-case suffixed name (`db_password_prod:`), a name with more than 6 suffix
@@ -41,8 +52,8 @@ So can the credential in a Basic or Token `Authorization` header written another
 way, such as separate name and value fields
 (`{"key": "Authorization", "value": "..."}`, as Postman and HAR exports write
 it), Markdown marks around the header name, a prefixed or backtick string
-(`f"..."`, `b"..."`), double-escaped JSON, a value on the next line, or a value
-quoted apart from its scheme. A Token value with no digit, `=` or inner `:`
+(`f"..."`, `b"..."`), a value on the next line, or a value quoted apart from its
+scheme. A Token value with no digit, `=` or inner `:`
 also passes through unless an upper-case letter comes somewhere after a
 lower-case one: only lower-case letters, only upper-case letters and capitals
 first (`ABCdef`) are not caught.
