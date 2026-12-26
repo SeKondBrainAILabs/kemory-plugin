@@ -2673,6 +2673,52 @@ class HookTest(LocalServerTest):
         self.assertEqual(r.stdout, "")
         self.assertEqual(Recorder.posts, [])
 
+    # Capture without a working lock: native Windows Python has no fcntl, and some
+    # filesystems refuse flock. fcntl is compiled into many Pythons, so an fcntl.py
+    # on PYTHONPATH would be ignored; a sitecustomize.py runs before capture.py.
+    NO_FCNTL = 'import sys\nsys.modules["fcntl"] = None\n'
+    FLOCK_FAILS = ("import errno\nimport fcntl\n\n\n"
+                   "def flock(fd, operation):\n"
+                   "    raise OSError(errno.ENOLCK, 'no locks available')\n\n\n"
+                   "fcntl.flock = flock\n")
+
+    def python_startup(self, code):
+        d = tempfile.mkdtemp(dir=self.home)
+        (pathlib.Path(d) / "sitecustomize.py").write_text(code)
+        return d
+
+    def assert_unlocked_capture_stores_turns_once(self, startup):
+        marker = pathlib.Path(self.home) / ".kemory" / ".captured" / "s"
+        marker.parent.mkdir(parents=True)
+        # Held throughout: a run that did take the lock would give up without posting.
+        with open(marker, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            t = self.transcript("one", "two", "three")
+            self.stop(t, PYTHONPATH=startup)
+            self.assertEqual(len(Recorder.posts), 1, "capture must post without the lock")
+            content = Recorder.posts[0][1]["content"]
+            self.assertEqual(json.loads(marker.read_text()), {
+                "digest": hashlib.sha256(content.encode()).hexdigest(),
+                "captured_turns": 3})
+            self.stop(t, PYTHONPATH=startup)
+            self.assertEqual(len(Recorder.posts), 1, "the marker must stop a second post")
+
+    def test_capture_without_fcntl_stores_turns_once(self):
+        self.assert_unlocked_capture_stores_turns_once(self.python_startup(self.NO_FCNTL))
+
+    def test_capture_when_flock_fails_stores_turns_once(self):
+        self.assert_unlocked_capture_stores_turns_once(self.python_startup(self.FLOCK_FAILS))
+
+    def test_capture_without_fcntl_creates_the_marker_only_when_it_posts(self):
+        startup = self.python_startup(self.NO_FCNTL)
+        marker = pathlib.Path(self.home) / ".kemory" / ".captured" / "s"
+        self.stop(self.transcript("one"), PYTHONPATH=startup)
+        self.assertEqual(Recorder.posts, [])
+        self.assertFalse(marker.exists())
+        self.stop(self.transcript("one", "two", "three"), PYTHONPATH=startup)
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertEqual(json.loads(marker.read_text())["captured_turns"], 3)
+
     # --- superseded API hosts ---------------------------------------------
     # A cached credential keeps the host it was written with, so a host that
     # stops serving the API survives on an existing install indefinitely. These
@@ -3073,6 +3119,41 @@ class CredentialTest(LocalServerTest):
         self.assertIn("expired=0", out)
         self.assertEqual(json.loads(creds.read_text())["access_token"],
                          "fresh-token")
+
+    def test_failed_write_back_keeps_the_fresh_token_and_removes_the_temp_file(self):
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": "rotated-refresh",
+                                  "expires_in": 3600}
+        # "already gone": the temp file vanishes before the replace fails, so
+        # the cleanup unlink fails too.
+        for name, lose_temp in (("temp file present", ""),
+                                ("temp file already gone", "    os.unlink(src)\n")):
+            with self.subTest(name):
+                creds = self.write_creds()
+                before = creds.read_text()
+                # Python imports sitecustomize at startup, which makes
+                # os.replace fail inside the child. It records what the temp
+                # file held at that moment.
+                inject = pathlib.Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, inject, ignore_errors=True)
+                seen = inject / "seen"
+                (inject / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "def fail(src, dst, **kw):\n"
+                    "    with open(src) as fh, "
+                    f"open({str(seen)!r}, 'w') as out:\n"
+                    "        out.write(fh.read())\n"
+                    f"{lose_temp}"
+                    "    raise OSError('injected')\n"
+                    "os.replace = fail\n")
+                out = self.resolve(PYTHONPATH=str(inject)).stdout
+                self.assertIn('"rotated-refresh"', seen.read_text(),
+                              "the failed write held the new refresh token")
+                self.assertIn("Bearer fresh-token", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(
+                    list(creds.parent.glob(".credentials-*.tmp")), [])
+                self.assertEqual(creds.read_text(), before)
 
     def test_token_with_more_than_a_minute_left_is_not_refreshed(self):
         self.write_creds(expires_at=time.time() + 120, access_token="still-good")
