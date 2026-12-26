@@ -939,6 +939,7 @@ class HookTest(LocalServerTest):
         "Authorization: Token $API_TOKEN1",
         "Authorization: Token <token1>",
         'headers={"Authorization": f"Token {token1}"}',
+        "Authorization: Token {token1}",
         "Authorization: Token YOUR_TOKEN_HERE",
         "Authorization: token\nabcdef123456 is the build",
         "Authorization: Token abc12",
