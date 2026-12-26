@@ -160,16 +160,24 @@ URL_PASSWORD = re.compile(
     r'(?i)\b[a-z][a-z0-9+.-]{0,31}://[^\s:/]{0,256}:([^\s/?#]{1,256})@'
 )
 
-# The credential in an Authorization: Basic header (base64 of user:password).
-# It is its own pattern, not a branch of SECRET: a branch there would win the
-# leftmost match and swallow a following keyword match. Only group 1, the
-# credential, is redacted, so the header name and scheme stay readable.
+# An Authorization header up to its scheme word, shared by AUTH_BASIC and
+# AUTH_TOKEN so both accept the same spellings.
 # (?<![a-z]) instead of \b lets HTTP_AUTHORIZATION and PROXY_AUTHORIZATION
 # (WSGI/CGI env, Django request.META, PHP $_SERVER) match. The separator accepts
 # ':', '=', '=>' (Ruby/PHP), an optional ']' after a quoted subscript
 # (headers['Authorization'] =), ',' after a quoted name (Java
 # setRequestProperty) and whitespace before a quote (nginx proxy_set_header,
 # Apache RequestHeader). Whitespace is [ \t] so a match never crosses a line.
+_AUTH_HEADER = (
+    r'(?i)(?<![a-z])authorization'
+    r'(?:\\?["\']?\]?[ \t]{0,16}[:=]>?|\\?["\'][ \t]{0,16},|[ \t]{1,16}(?=\\?["\']))'
+    r'[ \t]{0,16}\\?["\']?'
+)
+
+# The credential in an Authorization: Basic header (base64 of user:password).
+# It is its own pattern, not a branch of SECRET: a branch there would win the
+# leftmost match and swallow a following keyword match. Only group 1, the
+# credential, is redacted, so the header name and scheme stay readable.
 # The lookahead requires a digit, one of + / = : @ ! # % & *, or a lowercase
 # letter followed later by an uppercase one (case-sensitive), so words such as
 # 'header', 'Authentication' and 'YOUR_CREDENTIALS_HERE' stay, while base64 with
@@ -180,12 +188,26 @@ URL_PASSWORD = re.compile(
 # Every quantifier is bounded: redact() runs on the whole raw prompt in the
 # synchronous prompt-recall hook.
 AUTH_BASIC = re.compile(
-    r'(?i)(?<![a-z])authorization'
-    r'(?:\\?["\']?\]?[ \t]{0,16}[:=]>?|\\?["\'][ \t]{0,16},|[ \t]{1,16}(?=\\?["\']))'
-    r'[ \t]{0,16}\\?["\']?basic[ \t]{1,16}'
+    _AUTH_HEADER + r'basic[ \t]{1,16}'
     r'(?=[^\s"\'\\,;]{0,511}[0-9+/=:@!#%&*]'
     r'|(?-i:[^\s"\'\\,;a-z]{0,511}[a-z][^\s"\'\\,;A-Z]{0,510}[A-Z]))'
     r'([^\s"\'\\,;$<{][^\s"\'\\,;]{5,511})'
+)
+
+# The credential in an Authorization: Token header (Django REST Framework,
+# GitHub's classic tokens). Only group 1 is redacted, as for AUTH_BASIC, and the
+# value may not start with $, < or {. The shape rule is narrower than Basic's,
+# because 'token' starts ordinary sentences: a digit, '=', a ':' with more after
+# it, or a lowercase letter followed later by an uppercase one, so
+# 'token expired:' and 'token missing/invalid' stay. The final {5,} is uncapped:
+# a 512 cap leaves the tail of a longer token in clear. It is one greedy run at
+# the end of the pattern, so the scan stays linear; every other quantifier is
+# bounded.
+AUTH_TOKEN = re.compile(
+    _AUTH_HEADER + r'token[ \t]{1,16}'
+    r'(?=[^\s"\'\\,;]{0,511}(?:[0-9=]|:[^\s"\'\\,;])'
+    r'|(?-i:[^\s"\'\\,;a-z]{0,511}[a-z][^\s"\'\\,;A-Z]{0,510}[A-Z]))'
+    r'([^\s"\'\\,;$<{][^\s"\'\\,;]{5,})'
 )
 
 # The text of an XML element whose name ends in a SECRET keyword (Maven
@@ -292,8 +314,9 @@ def redact(text: str) -> str:
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, BEARER, SK_DASHED, SUFFIXED and the four vendor key
-    # patterns, URL_PASSWORD's password group, AUTH_BASIC's credential group,
-    # XML_ELEMENT's text group and USER_FLAG's password group.
+    # patterns, URL_PASSWORD's password group, the credential groups of
+    # AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and USER_FLAG's
+    # password group.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -308,6 +331,7 @@ def redact(text: str) -> str:
         ]
         + [m.span(1) for m in URL_PASSWORD.finditer(text)]
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
+        + [m.span(1) for m in AUTH_TOKEN.finditer(text)]
         + [m.span(1) for m in XML_ELEMENT.finditer(text)]
         + [m.span(m.lastindex) for m in USER_FLAG.finditer(text)]
     )
