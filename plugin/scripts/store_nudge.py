@@ -49,6 +49,8 @@ try:
     hook = json.loads(os.environ["HOOK_INPUT"])
 except Exception:
     die()
+if not isinstance(hook, dict):
+    die()
 
 # A Stop hook that fires because of a Stop hook would nudge in a loop. Claude
 # Code also caps consecutive continuations, but this is the cheap guard.
