@@ -233,6 +233,75 @@ XML_ELEMENT = re.compile(
     r'(?=<\\?/' + _XML_NAME + r'\s{0,64}>)'
 )
 
+# The password in a user:password argument of -u, -U, --user or --proxy-user
+# (curl and the like), on any command: aliases, $CURL and prose leak it too.
+# The flag ends a short cluster (-sSu), takes spaces, '=' or list commas before
+# the value, or has it glued on (-uadmin:pw). Only the password is redacted:
+# redact() takes the one group that matched, chosen by how the value is quoted
+# (JSON-escaped quote, double, single, or none before the user name). A quote
+# glued to the flag must be followed by a user name character, or the closing
+# quote of "-u" would read as an opening one and take the prose after it.
+# Left alone: uid:gid numbers, and in place of the password a '//' (URL) or a
+# reference ($(...), ${...}, a whole $UPPER_CASE, <name>, {name}). It is its
+# own pattern, not a branch of SECRET: a branch there would win the leftmost
+# match and leak a later secret. The flags are case-sensitive, and every
+# quantifier is bounded: redact() runs on the whole raw prompt in the
+# synchronous prompt-recall hook.
+#
+# DEEP_USER_FLAG is the same pattern for JSON nested in JSON (see _DEEP_SEP):
+# up to 32 backslashes before the argument's quotes, and escaped line breaks in
+# a list. redact() takes the union, so USER_FLAG's matches stay as they are.
+#
+# Any command's -u counts, so the text after the first ':' also goes from
+# harmless values such as docker's -u node:node or rsync -avu host:/path.
+# Best-effort, these still pass: a key as the user name with an empty password,
+# an all-digit pair, a password shaped like one of the references above or
+# starting with '//', unusual quoting or backslash escapes, other joins (a
+# line break, a space after '='), a value glued to a cluster, more than 8
+# letters before the u, a user name over 256 characters and the part of a
+# password past 4096.
+_ARG_END = r'(?![^\s"\'`\\])'
+
+
+# esc: the backslashes an escaped double quote must have; opt: the ones a quote
+# may have; gap: the space after a comma in an argument list.
+def _user_flag(esc, opt, gap):
+    not_ref = (
+        r'(?!//|' + opt + r'["\']?(?:\$[({]'
+        r'|(?:\$[A-Z_][A-Z0-9_]{0,63}|<[^<>\s]{1,64}>|\{[^{}\s]{1,64}\})'
+        + _ARG_END + r'))'
+    )
+    return re.compile(
+        # The flag, not the tail of a longer word; it may follow a literal \n.
+        r'(?:(?<![\w-])|(?<=\\[nrt]))'
+        r'(?:(?:-[A-Za-z0-9]{0,8}[uU]|--(?:proxy-)?user)'
+        r'(?:[ \t]{1,16}|=|' + opt + r'["\'][ \t]{0,16},' + gap
+        + r'(?=' + opt + r'["\'])'
+        r'|(?=' + opt + r'["\'][\w$.@%+-]))'
+        r'|-[uU](?=[A-Za-z0-9$:]))'
+        r'(?!' + opt + r'["\']?[0-9]{1,10}:[0-9]{1,10}' + _ARG_END + r')'
+        # user:password inside one pair of quotes.
+        r'(?:' + esc + r'"[^":\n]{0,256}:' + not_ref + r'([^"\n]{1,4096})'
+        r'|"[^":\n]{0,256}:' + not_ref + r'((?:\\.|[^"\\\n]){1,4096})'
+        r"|\\?'[^':\n]{0,256}:" + not_ref + r"([^'\n]{1,4096})"
+        # No quote around the pair; the user name, the password or both may have
+        # their own. The \"...\" form comes before \\. here, or \\. takes the
+        # opening \" and a JSON-escaped quoted password loses only its first
+        # word. The password's own \" keeps one backslash at any depth: \\.
+        # takes the others in pairs.
+        r'|(?:' + esc + r'"[^":\n]{0,256}' + esc + r'"'
+        r'|"[^":\n]{0,256}"|\'[^\':\n]{0,256}\')?'
+        r'[^\s:"\'`]{0,256}:' + not_ref
+        + r'((?:\\"[^"\n]{1,4096}\\"|"(?:\\.|[^"\\\n]){1,4096}"'
+        r'|\'[^\'\n]{1,4096}\'|\\.|[^\s"\'`\\]){1,4096}))'
+    )
+
+
+USER_FLAG = _user_flag(r'\\', r'\\?', r'\s{0,16}')
+DEEP_USER_FLAG = _user_flag(
+    r'\\{1,32}', r'\\{0,32}', r'(?:\s|\\{1,32}[nrt]){0,16}'
+)
+
 PLACEHOLDER = "[REDACTED]"
 
 
@@ -268,7 +337,8 @@ def redact(text: str) -> str:
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED
     # and the four vendor key patterns, URL_PASSWORD's password group,
-    # AUTH_BASIC's credential group and XML_ELEMENT's text group.
+    # AUTH_BASIC's credential group, XML_ELEMENT's text group and the password
+    # group of USER_FLAG and DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -284,6 +354,11 @@ def redact(text: str) -> str:
         + [m.span(1) for m in URL_PASSWORD.finditer(text)]
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
         + [m.span(1) for m in XML_ELEMENT.finditer(text)]
+        + [
+            m.span(m.lastindex)
+            for pattern in (USER_FLAG, DEEP_USER_FLAG)
+            for m in pattern.finditer(text)
+        ]
     )
     merged = []
     for start, end in spans:
