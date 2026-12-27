@@ -24,7 +24,10 @@ and restricted keys (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`), Google API
 keys (`AIza`), GitLab personal access tokens (`glpat-`),
 AWS access key ids, `SECRET…KEY=` assignments such as `AWS_SECRET_ACCESS_KEY=`,
 `PRIVATE_KEY=`, `ACCESS_KEY=` and `AccountKey=`, upper-case names with a
-suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`, the
+suffix such as `SECRET_KEY_BASE=`, `DB_PASSWORD_PROD=` and `PASSWORD2=`,
+passphrase assignments, including an unquoted phrase of several words,
+upper-case `PASS` names such as `DB_PASS=`, `SMTP_PASS2=` and `PASS=` (but not
+names ending in `BYPASS` or `COMPASS`, or `XPASS`), the
 password in
 `scheme://user:pass@host` URLs, the text of XML elements whose names end in
 such a keyword, such as `<password>...</password>` or
@@ -60,6 +63,21 @@ the user name with an empty password (`-u mykey:`), an all-digit pair
 (`-u 1234:5678`), a password shaped like a placeholder or variable (`{...}`,
 `<...>`, `${...`, `$(...`, `$UPPER_CASE`), and a user name or password with
 unusual quoting or backslash escapes.
+For passphrases and `PASS` names, these can pass through: lower- and mixed-case
+`PASS` names (`db_pass`, `dbPass`) and a passphrase name with a lower-case
+suffix (`passphrase_prod`); an unquoted `PASS:` key, and a quoted `"PASS":` key
+with an unquoted value; an unquoted passphrase from its first `,`, `;`, `}` or
+unpaired `"` on, and all of it when fewer than 6 characters come before that;
+and a value that does not directly follow the name and `:`, `=` or `=>`
+(`--passphrase <value>`, `ENV DB_PASS <value>`,
+`os.environ["DB_PASS"] = "<value>"`, `define('DB_PASS', '<value>')`,
+`Enter pass phrase for server.key: <value>`, or a Kubernetes name/value pair).
+They are also not covered as XML elements (`<passphrase>...</passphrase>`), and
+only partly in nested JSON: a key or quoted value two or more JSON strings deep,
+or a typed-out `\n` or `\t` between the name and the value, can pass through.
+For every other name, an unquoted value can pass through from its first space,
+`,`, `;`, `}` or quote on, and all of it when fewer than 6 characters come
+before that (`DB_PASS=p@s,sw0rd123`).
 If you work with sensitive material, leave capture disabled.
 
 **Local state.** The files the plugin writes under `~/.kemory/`, and what each

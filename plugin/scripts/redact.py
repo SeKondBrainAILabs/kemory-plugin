@@ -171,6 +171,38 @@ SUFFIXED = _suffixed(_SEP)
 DEEP_SUFFIXED = _suffixed(_DEEP_SEP)
 DEEP_SECRET = re.compile(r'(?i)' + _KEYWORD + _DEEP_SEP + _VALUE)
 
+# A passphrase, and an upper-case PASS name (DB_PASS=, SMTP_PASS2=, PASS=).
+# Each is its own pattern, unioned in redact(), and not a keyword of SECRET:
+# there 'passphrase: password: <value>' takes 'password:' as the value and leaks
+# what follows.
+#
+# PASSPHRASE matches any case. An unquoted phrase is several words, so it runs
+# past spaces, to the first ',', ';', '}', unpaired double quote or line end. It
+# steps over a double-quoted part, or it would swallow a later
+# GPG_PASSPHRASE="..." name and leak the value. It does not step over a
+# single-quoted one, because an apostrophe is common in a phrase (my dog's
+# dinner), so passphrase: see GPG_PASSPHRASE='correct horse, battery staple'
+# keeps the part from the comma on. The separator may cross a line break, so a
+# line ending in 'passphrase:' also hides the next line up to its first comma.
+#
+# PASS_NAME is case-sensitive: 'pass' is an ordinary word. BYPASS, COMPASS and
+# XPASS are left alone, and so are names glued to the first two (STANDBYPASS=).
+# An unquoted 'PASS:' and a quoted "PASS": with an unquoted value are left alone,
+# as test runners and code print them (case "PASS": return). The bare name takes
+# [ \t] and (?!=) so that 'PASS' above a line of '=====' is not an assignment.
+# Neither pattern has a _DEEP_SEP form for JSON nested in JSON.
+PASSPHRASE = re.compile(
+    r'(?i)pass[ _-]?phrase(?-i:' + _SUFFIX + r')?' + _SEP
+    + r'(?:[^\s"\',;}=\\](?:[^\n",;}]|"[^"\n]{0,256}"){5,}|' + _VALUE + r')'
+)
+PASS_NAME = re.compile(
+    r'(?<!BY)(?<!COM)(?<!\bX)PASS(?:'
+    r'(?:' + _SUFFIX + r'|(?<=[A-Z0-9_]PASS))' + _SEP
+    + r'|\\?["\']?[ \t]*=(?!=)>?[ \t]*\\?'
+    r'|\\?["\'][ \t]*:[ \t]*(?=\\?["\'])\\?'
+    r')' + _VALUE
+)
+
 # The password in scheme://user:password@host. Only group 1 is redacted, so the
 # user and host stay readable: Python's lookbehind must be fixed-width, and a
 # .sub pass with this pattern would eat the whole URL, so redact() takes
@@ -359,10 +391,11 @@ def redact(text: str) -> str:
     """Replace credential-shaped substrings with a placeholder."""
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
-    # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED
-    # and the four vendor key patterns, URL_PASSWORD's password group, the
-    # credential groups of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group
-    # and the password group of USER_FLAG and DEEP_USER_FLAG.
+    # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
+    # PASSPHRASE, PASS_NAME and the four vendor key patterns, URL_PASSWORD's
+    # password group, the credential groups of AUTH_BASIC and AUTH_TOKEN,
+    # XML_ELEMENT's text group and the password group of USER_FLAG and
+    # DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -371,7 +404,8 @@ def redact(text: str) -> str:
             m.span()
             for pattern in (
                 SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
-                GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY, GITLAB_PAT,
+                PASSPHRASE, PASS_NAME, GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY,
+                GITLAB_PAT,
             )
             for m in pattern.finditer(text)
         ]
