@@ -1040,6 +1040,23 @@ class HookTest(LocalServerTest):
         '{\\\\\\"token\\\\\\": null}',
         '{\\\\\\"TOKEN_COUNT\\\\\\": 123456}',
         'the \\\\\\"password\\\\\\" field is required',
+        # "pass" as test-runner output, inside other words, and passphrases
+        # that are only talked about.
+        "--- PASS: TestRedactsPassphrase (0.00s)",
+        "PASS: test/redact.test.js",
+        "XPASS: test_long_name",
+        "PASS\n====== 12 passed ======",
+        'case "PASS": return "green"',
+        "BYPASS=enabled",
+        "BYPASS_CACHE=enabled",
+        "COMPASS: northwest",
+        "first_pass: complete",
+        "TEST_PASS_COUNT=12",
+        "the passphrase is stored in vault",
+        "add a passphrase field to the form",
+        "if passphrase == None:",
+        '{"passphrase":null,"user":"bob"}',
+        "Enter pass phrase for server.key:",
     ]
 
     def _captured(self, line):
@@ -1656,6 +1673,127 @@ class HookTest(LocalServerTest):
             with self.subTest(name=name):
                 lines = self._captured(name + "=valueabc123").strip().splitlines()
                 self.assertEqual(lines[-1], "- [REDACTED]")
+
+    def test_capture_redacts_passphrase_and_pass_names(self):
+        # A passphrase is a password, and DB_PASS / SMTP_PASS are common
+        # .env names for one.
+        cases = [
+            ("GPG_PASSPHRASE=" + "correcthorse" + "battery", "correcthorsebattery"),
+            ("passphrase: " + "correcthorse" + "battery", "correcthorsebattery"),
+            ("DB_PASS=" + "hunter2" + "secretvalue", "hunter2secretvalue"),
+            ('export SMTP_PASS="' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ]
+        for line, value in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_pass_name_shape(self):
+        # Exact output: only the text from "pass" onwards goes, so DB_ stays.
+        cases = [
+            ("DB_PASS=valueabc123", "DB_[REDACTED]"),
+            ("DBPASS=valueabc123", "DB[REDACTED]"),
+            ('{"DB_PASS":"valueabc123"}', '{"DB_[REDACTED]}'),
+            ('{"DB_PASS":12345678}', '{"DB_[REDACTED]}'),
+            ("'DB_PASS' => 'valueabc123'", "'DB_[REDACTED]"),
+            ('DB_PASS = "my dog, ate; it"', "DB_[REDACTED]"),
+            ("DB_PASS=12345678", "DB_[REDACTED]"),
+            ("DB_PASS=valueabc123 --host db", "DB_[REDACTED] --host db"),
+            ("DB_PASS=abcdef;ghijkl", "DB_[REDACTED];ghijkl"),
+            ("PASS=valueabc123", "[REDACTED]"),
+            ('PASS = "valueabc123"', "[REDACTED]"),
+            ('PASS => "valueabc123"', "[REDACTED]"),
+            ("'PASS' => 'valueabc123'", "'[REDACTED]"),
+            ('{"PASS": "valueabc123"}', '{"[REDACTED]}'),
+            ("DB_PASS_PROD=valueabc123", "DB_[REDACTED]"),
+            ("SMTP_PASS2=valueabc123", "SMTP_[REDACTED]"),
+            ("PASS2=valueabc123", "[REDACTED]"),
+            ("PASS_PROD=valueabc123", "[REDACTED]"),
+            ("GPG_PASSPHRASE_PROD=valueabc123", "GPG_[REDACTED]"),
+            ("PASSPHRASE2=valueabc123", "[REDACTED]"),
+            ("DB_PASS_A_B_C_D_E_F=valueabc123", "DB_[REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_capture_redacts_a_passphrase_of_several_words(self):
+        cases = [
+            ('keyPassphrase: "correct horse battery staple"', "key[REDACTED]"),
+            ("ssh_key_pass_phrase=valueabc123", "ssh_key_[REDACTED]"),
+            ("pass-phrase: valueabc123", "[REDACTED]"),
+            ("passphrase => valueabc123", "[REDACTED]"),
+            ("Enter pass phrase: valueabc123", "Enter [REDACTED]"),
+            ("passphrase: correct horse battery staple", "[REDACTED]"),
+            ("passphrase: my dog ate it all", "[REDACTED]"),
+            ("passphrase: my dog's dinner", "[REDACTED]"),
+            ("GPG_PASSPHRASE_PROD=correct horse battery staple", "GPG_[REDACTED]"),
+            ("GPG_PASSPHRASE=valueabc123 ./scripts/release.sh --publish",
+             "GPG_[REDACTED]"),
+            ("passphrase: correct horse battery staple, user: bob",
+             "[REDACTED], user: bob"),
+            ('passphrase: see GPG_PASSPHRASE="correct horse battery staple"',
+             "[REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+        content = self._captured("passphrase:\ncorrect horse battery staple")
+        for word in ("correct", "horse", "battery", "staple"):
+            self.assertNotIn(word, content)
+
+    def test_pass_name_value_minimum_length_is_six(self):
+        for line, expected in (
+            ("DB_PASS=abc123", "DB_[REDACTED]"),
+            ("DB_PASS=abc12", "DB_PASS=abc12"),
+            ("PASS=abc12", "PASS=abc12"),
+            ("passphrase=abc123", "[REDACTED]"),
+            ("passphrase=abc12", "passphrase=abc12"),
+        ):
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_prompt_recall_redacts_passphrase_and_pass_names(self):
+        value = "hunter2" + "secretvalue"
+        for name in ("DB_PASS", "GPG_PASSPHRASE"):
+            with self.subTest(name=name):
+                Recorder.posts.clear()
+                self.recall(prompt=f"why does {name}={value} fail")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_pass_name_does_not_hide_the_secret_after_it(self):
+        value = "hunter2" + "secretvalue"
+        for names in ("passphrase: password: ", "DB_PASS: token: ",
+                      "PASSPHRASE_X: DB_PASSWORD_PROD: "):
+            with self.subTest(names=names):
+                self.assertNotIn(value, self._captured(names + value))
+
+    def test_prompt_recall_pass_name_patterns_are_bounded(self):
+        # Repeated names, long whitespace after a separator, and phrases that
+        # never end. The hook payload stays under 128 KiB.
+        for n, unit in enumerate((
+            "DB_PASS_",
+            "PASSPHRASE_",
+            "PASS2_",
+            "DB_PASS" + " " * 40,
+            "PASS=" + " " * 40,
+            "passphrase:" + " " * 40,
+            "passphrase: a",
+            'passphrase: a"' + "b" * 255,
+        )):
+            prompt = unit * (110_000 // (len(json.dumps(unit)) - 2))
+            with self.subTest(unit=unit[:30]):
+                self.assertTrue(100_000 <= len(json.dumps(prompt)) <= 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"pass{n}")
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_prompt_recall_redacts_keyword_suffix_names(self):
         for line, value in self.SUFFIXED_NAMES[:3]:
