@@ -203,6 +203,68 @@ PASS_NAME = re.compile(
     r')' + _VALUE
 )
 
+# A quoted value that holds a backslash escape: _VALUE and SECRET's quoted
+# branches end a value at the first quote, so "ab\"cdef..." leaked what follows
+# the escaped one. Here an escape is part of the value, in plain text ("...") and
+# in JSON-escaped text (\"...\", where an inner quote is \\\"). These are their
+# own patterns, unioned in redact(): in place of SECRET's quoted branches the
+# rule swallowed the assignment after a value that ends in a backslash
+# (password="C:\dir\" token="...").
+#
+# Each value has two forms: up to its closing quote, or, with none in reach, one
+# run up to whitespace or a delimiter (uncapped, like SECRET's unquoted branch).
+# - The cap counts pieces. A \uXXXX escape is one piece, so a character is at most
+#   two (an emoji's surrogate pair, a newline as \\n) and 512 covers 256 characters.
+# - Every piece has exactly one reading. An optional tail, or \u as its own piece,
+#   would let a run of escapes split in many ways, and a missing closing quote would
+#   then take exponential time in the synchronous prompt-recall hook.
+# _ASSIGN is _SEP without its last backslash, which here belongs to the quote.
+_ASSIGN = r'\\?["\']?\s*[:=]>?\s*'
+_HEX4 = r'u[0-9A-Fa-f]{4}'
+
+
+def _escaped_value(q: str) -> str:
+    plain = r'[^\\\n' + q + r']'
+    bare = r'[^\s"\',;}\\]'
+    # Plain text: a backslash and the character after it are one piece.
+    char = plain + r'|\\(?:' + _HEX4 + r'|(?!' + _HEX4 + r')[^\n])'
+    # JSON-escaped text: \\ takes the \\ or \" after it, so \" alone is the close.
+    pair = r'\\\\(?:\\[\\' + q + r']|' + _HEX4 + r'|(?!\\[\\' + q + r']|' + _HEX4 + r'))'
+    single = r'\\(?:' + _HEX4 + r'|(?!' + _HEX4 + r')[^\s\\' + q + r'])'
+    return (
+        q + r'(?:(?:' + char + r'){6,512}' + q
+        + r'|(?:' + bare + r'|\\\S){6,})'
+        + r'|\\' + q + r'(?:(?:' + plain + r'|' + pair + r'|' + single + r'){6,512}\\' + q
+        + r'|(?:' + bare + r'|' + pair + r'|' + single + r'){6,})'
+    )
+
+
+# names: a pattern for a name and its separator, up to the value's opening quote.
+def _escaped_quoted(names: str) -> re.Pattern:
+    return re.compile(
+        names + r'(?:' + _escaped_value('"') + r'|' + _escaped_value("'") + r')'
+    )
+
+
+# SECRET's and SUFFIXED's names, then PASSPHRASE's, then PASS_NAME's. They are
+# separate patterns so that a match running from one value on to a later name
+# cannot hide that name's own match.
+ESCAPED_QUOTED = _escaped_quoted(
+    r'(?:(?i:' + _KEYWORD + r')'
+    r'|(?:API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN|API_?KEY|PRIVATE_?KEY'
+    r'|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)' + _SUFFIX + r')'
+    + _ASSIGN
+)
+ESCAPED_PASSPHRASE = _escaped_quoted(
+    r'(?i:pass[ _-]?phrase)' + _SUFFIX + r'?' + _ASSIGN
+)
+ESCAPED_PASS_NAME = _escaped_quoted(
+    r'(?<!BY)(?<!COM)(?<!\bX)PASS(?:'
+    r'(?:' + _SUFFIX + r'|(?<=[A-Z0-9_]PASS))' + _ASSIGN
+    + r'|\\?["\']?[ \t]*=(?!=)>?[ \t]*'
+    r'|\\?["\'][ \t]*:[ \t]*)'
+)
+
 # The password in scheme://user:password@host. Only group 1 is redacted, so the
 # user and host stay readable: Python's lookbehind must be fixed-width, and a
 # .sub pass with this pattern would eat the whole URL, so redact() takes
@@ -392,10 +454,10 @@ def redact(text: str) -> str:
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
-    # PASSPHRASE, PASS_NAME and the four vendor key patterns, URL_PASSWORD's
-    # password group, the credential groups of AUTH_BASIC and AUTH_TOKEN,
-    # XML_ELEMENT's text group and the password group of USER_FLAG and
-    # DEEP_USER_FLAG.
+    # PASSPHRASE, PASS_NAME, the three ESCAPED_* quoted-value patterns and the
+    # four vendor key patterns, URL_PASSWORD's password group, the credential
+    # groups of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and the
+    # password group of USER_FLAG and DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -404,8 +466,8 @@ def redact(text: str) -> str:
             m.span()
             for pattern in (
                 SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
-                PASSPHRASE, PASS_NAME, GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY,
-                GITLAB_PAT,
+                PASSPHRASE, PASS_NAME, ESCAPED_QUOTED, ESCAPED_PASSPHRASE,
+                ESCAPED_PASS_NAME, GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY, GITLAB_PAT,
             )
             for m in pattern.finditer(text)
         ]
