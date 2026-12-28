@@ -353,7 +353,7 @@ def mcp_log_dir():
 
     best = None
     for root in roots:
-        for path in glob.glob(os.path.join(root, "claude-cli-nodejs", "*", f"mcp-logs-{slug}")):
+        for path in glob.glob(os.path.join(glob.escape(root), "claude-cli-nodejs", "*", f"mcp-logs-{slug}")):
             if not os.path.isdir(path):
                 continue
             try:
