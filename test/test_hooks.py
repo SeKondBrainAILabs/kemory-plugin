@@ -2248,6 +2248,167 @@ class HookTest(LocalServerTest):
                 self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
                 self.assertTrue(self.searches(), "the hook never reached the search")
 
+    def test_capture_redacts_a_json_password_holding_an_escaped_quote(self):
+        # JSON escapes a '"' inside a string as '\"'. The value runs to the
+        # closing quote, not to the first escaped one.
+        cases = [
+            ('{"password": "ab\\"' + "cdefghijklmn" + '"}', "cdefghijklmn"),
+            ('{"token": "x\\"' + "yz0123456789" + '"}', "yz0123456789"),
+            ('{\\"password\\": \\"ab\\\\\\"' + "cdefghijklmn" + '\\"}', "cdefghijklmn"),
+        ]
+        for line, fragment in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(fragment, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_json_encoded_password(self):
+        # json.dumps writes the text, so the escapes are the ones a real
+        # encoder produces: once for a JSON file, twice for JSON in a string.
+        # Each value ends in its own marker, and no marker may be uploaded.
+        middles = ['"', "\\", '\\"', '"\\', '""', '" "', "\\\\", "', ", "\n", '\u00e9"']
+        for depth in (1, 2):
+            for keyword in ("password", "DB_PASSWORD_PROD"):
+                lines = []
+                for i, middle in enumerate(middles):
+                    for size in (0, 2, 5, 8):
+                        value = "abcdefgh"[:size] + middle + f"tail{i}{size}x" + middle
+                        line = json.dumps({keyword: value})
+                        lines.append(line if depth == 1 else json.dumps(line))
+                with self.subTest(depth=depth, keyword=keyword):
+                    content = self._captured("\n".join(lines))
+                    self.assertEqual(re.findall(r"tail\d+x", content), [])
+                    self.assertEqual(content.count("[REDACTED]"), len(lines))
+
+    def test_capture_redacts_a_256_character_password_of_escapes(self):
+        # Characters that JSON writes as long escapes, with spaces so that only
+        # the closing quote ends the value.
+        for char in ("\u00e9", "\u4e2d", "\U0001f600", "\n", '"', "\\"):
+            value = ((char + " ") * 128)[:252] + "tail"
+            once = json.dumps({"password": value})
+            for line in (once, json.dumps(once)):
+                with self.subTest(char=char, line=line[:30]):
+                    content = self._captured(line)
+                    self.assertNotIn("tail", content)
+                    self.assertEqual(content.count("[REDACTED]"), 1)
+
+    def test_capture_redacts_escaped_quotes_in_every_quoted_form(self):
+        cases = [
+            ("{'password': 'ab\\'" + "cdefghijklmn'}", "- {'[REDACTED]}"),
+            ('DB_PASSWORD_PROD="ab\\"' + 'cdefghijklmn"', "- DB_[REDACTED]"),
+            ("{'password' => 'ab\\'" + "cdefghijklmn'}", "- {'[REDACTED]}"),
+            # Over the cap: one run, up to the closing quote.
+            ('{"password": "ab\\"' + "cdef" * 160 + '"}', '- {"[REDACTED]"}'),
+            ('{\\"password\\": \\"abcdef\\\\\\"' + "cdef" * 160 + '\\"}',
+             '- {\\"[REDACTED]\\"}'),
+            # No closing quote, with few and with many characters before the
+            # escaped one.
+            ('{"password": "ab\\"' + "cdefghijklmn", '- {"[REDACTED]'),
+            ('{"password": "abcdef\\"' + "cdefghijklmn", '- {"[REDACTED]'),
+            ('{\\"password\\": \\"ab\\\\\\"' + "cdefghijklmn", '- {\\"[REDACTED]'),
+            ('{\\"password\\": \\"abcdef\\\\\\"' + "cdefghijklmn", '- {\\"[REDACTED]'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line[:40]):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_capture_keeps_the_fields_after_a_quoted_password(self):
+        cases = [
+            ('{"password": "' + 'hunter22x", "user": "bob"}', '- {"[REDACTED], "user": "bob"}'),
+            ('{"password": "' + 'abcdef\\\\", "user": "bob"}', '- {"[REDACTED], "user": "bob"}'),
+            ('"{\\"password\\": \\"' + 'hunter22x\\", \\"user\\": \\"bob\\"}"',
+             '- "{\\"[REDACTED], \\"user\\": \\"bob\\"}"'),
+            # A short value that ends in a backslash, in JSON-escaped text.
+            ('"{\\"password\\": \\"' + 'abcd\\\\\\\\\\", \\"user\\": \\"bob\\"}"',
+             '- "{\\"[REDACTED], \\"user\\": \\"bob\\"}"'),
+            ('{"password": "ab\\\\", "user": "bobby"}', '- {"password": "ab\\\\", "user": "bobby"}'),
+            ('{"password": "ab\\"cd", "user": "bobby"}', '- {"password": "ab\\"cd", "user": "bobby"}'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_escaped_quote_does_not_hide_the_assignment_after_it(self):
+        # A value that ends in a backslash, not an escape: the quote closes it.
+        for name in ("password", "DB_PASSWORD_PROD"):
+            with self.subTest(name=name):
+                content = self._captured(
+                    name + '="C:\\my dir\\" token="' + 'secretvalue1"')
+                self.assertNotIn("my dir", content)
+                self.assertNotIn("secretvalue1", content)
+
+    def test_prompt_recall_redacts_a_password_holding_an_escaped_quote(self):
+        self.recall(prompt='why does {"password": "ab\\"' + 'cdefghijklmn"} get a 401')
+        query = self.searches()[0]["query"]
+        self.assertNotIn("cdefghijklmn", query)
+        self.assertIn("get a 401", query)
+
+    def test_prompt_recall_escaped_quote_pattern_is_bounded(self):
+        # In the first four, one opener is followed by escapes and a newline, so
+        # there is no closing quote and the scan backtracks. If the pattern could
+        # read a run of escapes in two ways, each would take about 10 s, the
+        # hook's timeout. They are kept that short so that such a pattern fails this test
+        # and does not hang it.
+        prompts = {
+            "backslashes": 'password=\\"' + "\\" * 76 + "\n",
+            "unicode escapes": 'password="' + "\\u00e9" * 25 + "\n",
+            "unicode escapes, escaped quote": 'password=\\"' + "\\u00e9" * 25 + "\n",
+            "escaped unicode escapes": 'password=\\"' + "\\\\u00e9" * 25 + "\n",
+            "openers": 'password="' * 10000,
+            "escaped openers": 'password=\\"' * 8000,
+            "escaped quotes, no close": ('password="' + '\\"' * 520 + "\n") * 54,
+            "nested escapes, no close": ('password=\\"' + '\\\\\\"' * 520 + "\n") * 27,
+            "one long run": 'password="' + '\\"' * 27000,
+        }
+        for name, prompt in prompts.items():
+            with self.subTest(shape=name):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=name.replace(" ", "-"))
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
+    def test_capture_redacts_passphrase_and_pass_values_holding_an_escaped_quote(self):
+        value = '"ab\\"' + 'cdefghijklmn"'
+        cases = [
+            ('{"passphrase": ' + value + "}", '- {"[REDACTED]}'),
+            ("GPG_PASSPHRASE_PROD=" + value, "- GPG_[REDACTED]"),
+            ("DB_PASS=" + value, "- DB_[REDACTED]"),
+            ('{"PASS": ' + value + "}", '- {"[REDACTED]}'),
+            ('{\\"SMTP_PASS\\": \\"ab\\\\\\"' + 'cdefghijklmn\\"}', '- {\\"SMTP_[REDACTED]}'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_capture_quoted_pass_value_does_not_hide_the_password_after_it(self):
+        # The first value ends in a backslash, so it reads as running into the
+        # second name. The second value must still be found from its own name.
+        for name in ("DB_PASS", "GPG_PASSPHRASE"):
+            with self.subTest(name=name):
+                content = self._captured(
+                    name + '="C:\\my dir\\" password="ab\\"' + 'cdefghijklmn"')
+                self.assertNotIn("cdefghijklmn", content)
+
+    def test_prompt_recall_escaped_quote_passphrase_patterns_are_bounded(self):
+        prompts = {
+            "passphrase backslashes": 'passphrase=\\"' + "\\" * 76 + "\n",
+            "pass backslashes": 'DB_PASS=\\"' + "\\" * 76 + "\n",
+            "passphrase openers": 'passphrase="' * 8000,
+            "pass openers": 'PASS="' * 16000,
+        }
+        for name, prompt in prompts.items():
+            with self.subTest(shape=name):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=name.replace(" ", "-"))
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
     def test_capture_redacts_a_json_escaped_private_key(self):
         # A service-account file pasted whole: newlines are a literal backslash-n.
         b1, b2 = self.KEY_BODY
