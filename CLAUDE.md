@@ -53,24 +53,16 @@ plugin, not here (`plugin/hooks/hooks.json` description). Do not add them here.
 
 Versions and releases:
 
-- `plugin/.claude-plugin/plugin.json` and `plugin/.grok-plugin/plugin.json` must be
-  byte-identical, with one `X.Y.Z` version. Four more must carry the same version:
-  `plugin/.muse-plugin/plugin.json`, `.claude-plugin/marketplace.json`
-  `plugins[0].version`, `plugins/cursor/.cursor-plugin/plugin.json` and
-  `.cursor-plugin/marketplace.json` `plugins[0].version`
-  (`scripts/check.sh`, "manifests agree" steps).
 - `.github/workflows/release.yml` tags `v<version>` on push to `main` and fails if
   `CHANGELOG.md` has no `## [X.Y.Z]` section. It does nothing if that tag exists.
-- Put a user-facing change in `changes/<topic>.md`, with only the headings Upgrading,
-  Added, Changed, Fixed, Removed, Notes. Never hand-edit `CHANGELOG.md`. Release with
-  `python3 scripts/release.py X.Y.Z` (`changes/README.md`).
+- Put a user-facing change in `changes/<topic>.md`. Never hand-edit `CHANGELOG.md`.
+  Release with `python3 scripts/release.py X.Y.Z` (`changes/README.md`).
 - This file is not user-facing, so a change to it needs no fragment.
 
 Hooks:
 
-- SessionStart and UserPromptSubmit hooks must stay synchronous: an async hook's stdout
-  is discarded, so context injection would die silently. Only `capture.sh` runs async
-  (`plugin/hooks/hooks.json` description).
+- Only `capture.sh` runs async (`plugin/hooks/hooks.json` description): an async hook's
+  stdout is discarded.
 - Hooks fail open and exit 0 on every error path. `mcp.sh` is the one deliberate
   exception: it exits non-zero when there is no credential (`CONTRIBUTING.md`),
   except under Grok Build, where it starts the bridge signed out.
@@ -81,9 +73,7 @@ Hooks:
   current directory first on `sys.path`, so a `json.py` in a user's project would run
   inside the hook that holds the refresh token. Put the program in a `.py` file next
   to the script and run `python3 "$DIR/x.py"`, which puts `plugin/scripts` there
-  instead. A test fails on any embedded program. A new module's name must not be a
-  standard-library name (`plugin/scripts` is first on `sys.path` for all of them) and
-  must not contain a hyphen.
+  instead. A test fails on any embedded program.
 - Hook programs read the payload from `HOOK_INPUT`, not `sys.stdin`: the script has
   already consumed stdin, as `store-nudge.sh:24-25` does.
 - Hooks run on the user's own `python3`, and the minimum is 3.9 (what macOS ships).
@@ -102,7 +92,8 @@ Redaction (`plugin/scripts/redact.py`):
 - It has copies in other repos: kemory-cli `internal/hook/redact.go` (the Cursor plugin
   runs it via `kemory hook`), hermes-kemory `hermes_kemory/redact.py` and
   openclaw-kemory `src/capture/redact.ts`. A pattern change here needs the same change
-  there.
+  there. The copies may lag behind: read each one before assuming that the pattern
+  you are extending exists there.
 - `SECRET` is one alternation, so the leftmost match wins and branch order only decides
   between matches at the same position. A branch that can start earlier and run longer
   (one that allows `-` and `_`) swallows the start of a later keyword, JWT or PEM match
@@ -114,26 +105,54 @@ Redaction (`plugin/scripts/redact.py`):
   with `/` and `=` in the bearer class, `Bearer abcdefgh/token=se:cretvalue` redacted
   to `[REDACTED]:cretvalue`, because the bearer match swallowed `token=` and stopped at
   `:`. Move the wider shape to its own pattern unioned in `redact()` instead.
+- So is adding an operator to the separator in `SECRET` or `_SEP`: with `:=` accepted
+  there, `token := &oauth2.Token{AccessToken: "x"}` matches from `token`, swallows
+  `AccessToken:` and leaks the value. Give it its own pattern (`DECLARED`) and test a
+  secret nested inside the assigned value.
+- Names and separators are defined in several places. `_KEYWORD` does not hold the
+  passphrase or `PASS` names, so a new assignment operator must reach `_KEYWORD`,
+  `_suffixed`, `_PHRASE_NAME`, `_PASS` and `_AUTH_HEADER` patterns. The `ESCAPED_*`
+  patterns have their own name list (`_ESCAPED_NAMES`) and separator (`_ASSIGN`): a new
+  name or operator needs an `ESCAPED_*` form too, or a value holding an escaped quote
+  leaks.
+- A name that gets its own pattern, outside `_KEYWORD` and `_suffixed`, has no
+  nested-JSON (`_DEEP_SEP`) or XML element form. Check both shapes and list any gap in
+  `SECURITY.md`.
+- An unquoted value that may run past spaces must also consume quoted strings inside it,
+  or it swallows a later keyword, stops at the opening quote and leaks the quoted value
+  (`passphrase: see GPG_PASSPHRASE="..."`).
+- A left guard such as `\b` or `(?<![a-z])` fails right after a JSON or percent escape:
+  in `\nsk-...` the character before the name is the letter `n`. Also accept
+  `_AFTER_ESCAPE`, as `STRIPE_KEY` does, and test with `json.dumps("x\n" + secret)`.
+- Each level of JSON nesting takes a quote from n to 2n + 1 backslashes (1, 3, 7, 15, 31).
+  A log message with its own quotes starts one step further along: size an escape cap and
+  its test from that case, not from a bare JSON object.
 - `redact()` runs on the whole raw prompt inside the synchronous prompt-recall hook
   (10 s timeout), before truncation, so every quantifier must be bounded: an uncapped
   `\b[a-z][a-z0-9+.-]*://...` took about 12 s on `'a.' * 20000`.
+- A bounded quantifier is still exponential if its alternatives can read the same text
+  in two ways: `(?:\\\\(?:\\[\\"])?|...){6,256}` took 12 s on `password=\"` plus 76
+  backslashes. Give each piece one reading with a lookahead (3.9 has no possessive
+  quantifiers). In the timing test use one opener with no closing quote after it, sized
+  to take about 10 s when broken: repeated openers close each other and hide the problem.
 - Each new bounded pattern needs its own adversarial timing input in a
   `test_*_is_bounded` test: `test_prompt_recall_url_pattern_is_bounded` exercises only
   `URL_PASSWORD`. Include repeated-header input: a separator class holding `-` let a
   `Private-Lines:`-anchored scan run across headers, and `'Private-Lines: 1\n' * 6000`
-  took 5.4 s. Keep each payload under about 120 KB: hooks export it as `HOOK_INPUT`,
-  Linux refuses exec with an environment string over 128 KiB, and the hook then fails
-  open with no request, so the test proves nothing.
+  took 5.4 s. Keep `len(json.dumps(prompt))`, not `len(prompt)`, under about 120 KB:
+  JSON doubles each quote and backslash, hooks export the payload as `HOOK_INPUT`, and
+  Linux refuses exec with an environment string over 128 KiB. The hook then fails open
+  with no request, so the test proves nothing unless it also asserts that a search
+  arrived.
 - GitHub push protection scans pushes to this public repo. Build vendor-key test
   fixtures (Stripe, GitHub, Google) by string concatenation, never as one complete
   literal (`PREFIXED_SK_KEYS` in `test/test_hooks.py`).
 
 Repo hygiene:
 
-- Every `*.sh` must be executable and every `*.json` must parse (`scripts/check.sh`).
-  Its json, sh and py `find` loops exclude only `./.git` (and `node_modules` for JSON),
-  so a venv or tool cache inside the repo is checked as if it were plugin code. Keep
-  them outside the tree.
+- The json, sh and py `find` loops in `scripts/check.sh` exclude only `./.git` (and
+  `node_modules` for JSON), so a venv or tool cache inside the repo is checked as if it
+  were plugin code. Keep them outside the tree.
 - The repo is public. `scripts/check.sh` fails on tracker ids and Notion links in any
   tracked file, and `release.yml` copies `CHANGELOG.md` into a public release.
 
@@ -199,9 +218,6 @@ changing the line.
 CI and `check.sh` run only `test/test_hooks.py`, so a new test file under `test/` never
 runs in CI. Add hook tests to `test_hooks.py`.
 
-Start scripts with `run_with_timeout`, not `subprocess.run`, and give every Popen
-`.wait()` or `.communicate()` a `timeout=`; `SubprocessTimeoutTest` fails otherwise.
-
 Tests build child environments with `clean_env()`, which drops every `KEMORY_*`
 variable, so a variable that `.coveragerc` expands must not start with `KEMORY_`.
 
@@ -212,6 +228,26 @@ file under it, and a `.pyc` holding a path string such as
 `PYTHON*` variable, so a `-I` probe that imports `plugin/scripts/redact.py` writes
 `__pycache__` anyway: pass `-B` too, or set `sys.dont_write_bytecode = True` before the
 import.
+
+To make a call fail inside a hook's Python (`os.replace`, `import fcntl`), put a
+`sitecustomize.py` in a temp directory and pass it as `PYTHONPATH`; for `fcntl` it sets
+`sys.modules["fcntl"] = None`. A shadow `fcntl.py` is ignored where `fcntl` is compiled
+into the interpreter (Ubuntu's `/usr/bin/python3`), so the test silently runs the locked
+path. A read-only credentials directory does not reach `write_back`'s cleanup, because
+`mkstemp` raises first.
+
+`_captured()` input must start with ordinary text: capture drops a user turn that starts
+with `<` (`intent()` in `transcript.py`), so an XML shape needs text before the tag.
+
+`kemory_find_duplicate_server` discards Python's stderr and fails open, so a test through
+`mcp.sh` cannot detect a crash in `find_duplicate_server`. A `DuplicateServerTest` case
+for a `kemory` CLI entry needs a fake `kemory` on `PATH`; without it the check returns
+before it reads any credential file.
+
+`test_hooks.py` does not start on Python 3.9 (`str | None` class annotations,
+`sys.stdlib_module_names`), and ruff and vermin do not check it for that, so a passing
+suite says nothing about 3.9. `uv python install 3.9` gets an interpreter to try a hook
+script on: put it first on `PATH` as `python3`.
 
 The tests start local HTTP servers on 127.0.0.1 and point `KEMORY_URL` at them. Some
 classes (`DuplicateServerTest`, `SkippedServerTest`) set `KEMORY_URL` to the hosted API
