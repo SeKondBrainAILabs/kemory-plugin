@@ -3828,6 +3828,84 @@ class CredentialTest(LocalServerTest):
         self.assertEqual(saved["refresh_token"], "rotated-refresh")
         self.assertEqual(saved["access_token"], "fresh-token")
 
+    def test_refresh_reply_that_is_not_an_object_reports_expired(self):
+        self.write_creds()
+        Recorder.token_payload = ["not", "an", "object"]
+        out = self.resolve().stdout
+        self.assertEqual(len(Recorder.posts), 1, "the refresh must have run")
+        self.assertIn("Bearer stale-token", out,
+                      "the credential is present; it must not read as signed out")
+        self.assertIn("expired=1", out)
+
+    def test_non_numeric_expires_in_keeps_the_rotated_refresh_token(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": "rotated-refresh",
+                                  "expires_in": "3600s"}
+        out = self.resolve().stdout
+        self.assertIn("Bearer fresh-token", out)
+        self.assertEqual(json.loads(creds.read_text())["refresh_token"],
+                         "rotated-refresh",
+                         "the old refresh token is revoked by the exchange")
+
+    def test_unusable_expires_in_saves_the_tokens_and_keeps_the_old_expiry(self):
+        for value in ("3600s", [3600], {"s": 1}, 10**400, float("inf"),
+                      float("nan"), "Infinity"):
+            with self.subTest(expires_in=str(value)[:20]):
+                creds = self.write_creds()
+                Recorder.token_payload = {"access_token": "fresh-token",
+                                          "refresh_token": "rotated-refresh",
+                                          "expires_in": value}
+                out = self.resolve().stdout
+                self.assertIn("Bearer fresh-token", out)
+                self.assertIn("expired=0", out)
+                text = creds.read_text()
+                self.assertNotIn("Infinity", text)
+                self.assertNotIn("NaN", text)
+                saved = json.loads(text)
+                self.assertEqual(saved["access_token"], "fresh-token")
+                self.assertEqual(saved["refresh_token"], "rotated-refresh")
+                self.assertEqual(saved["expires_at"], 1.0)
+
+    def test_unusable_refresh_reply_keeps_the_old_credential(self):
+        for reply in ([], "text", 7, None, True, {"access_token": 7},
+                      {"access_token": ["x"]}, {"access_token": {"a": 1}}):
+            with self.subTest(reply=reply):
+                creds = self.write_creds()
+                before = creds.read_bytes()
+                Recorder.token_payload = reply
+                out = self.resolve().stdout
+                self.assertIn("Bearer stale-token", out)
+                self.assertIn("expired=1", out)
+                self.assertEqual(creds.read_bytes(), before)
+
+    def test_non_string_refresh_token_in_the_reply_is_ignored(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": ["x"]}
+        out = self.resolve().stdout
+        self.assertIn("Bearer fresh-token", out)
+        self.assertEqual(json.loads(creds.read_text())["refresh_token"],
+                         "refresh-me")
+
+    def test_unusable_issuer_reports_expired(self):
+        for issuer in ("idp.example.test/realms/s9n", 7):
+            with self.subTest(issuer=issuer):
+                self.write_creds(issuer=issuer)
+                out = self.resolve().stdout
+                self.assertIn("Bearer stale-token", out)
+                self.assertIn("expired=1", out)
+
+    def test_numeric_string_expires_in_is_used(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "expires_in": "3600"}
+        before = time.time()
+        self.assertIn("expired=0", self.resolve().stdout)
+        saved = json.loads(creds.read_text())
+        self.assertGreaterEqual(saved["expires_at"], before + 3500)
+        self.assertLessEqual(saved["expires_at"], time.time() + 3600)
+
     def test_refresh_saves_a_future_expires_at(self):
         # An unsaved expiry leaves the old past time on disk, so every later
         # hook refreshes again and rotates the refresh token again.

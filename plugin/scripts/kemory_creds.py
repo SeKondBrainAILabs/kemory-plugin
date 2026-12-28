@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shlex
 import tempfile
@@ -71,33 +72,44 @@ def refresh(d):
     import urllib.parse
     import urllib.request
 
-    issuer = (d.get("issuer") or "").rstrip("/")
-    token = d.get("refresh_token")
-    client = d.get("client_id")
-    if not (issuer and token and client):
-        return False
-    body = urllib.parse.urlencode({
-        "grant_type": "refresh_token",
-        "refresh_token": token,
-        "client_id": client,
-    }).encode()
-    req = urllib.request.Request(
-        issuer + "/protocol/openid-connect/token",
-        data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
     try:
+        issuer = (d.get("issuer") or "").rstrip("/")
+        token = d.get("refresh_token")
+        client = d.get("client_id")
+        if not (issuer and token and client):
+            return False
+        body = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": token,
+            "client_id": client,
+        }).encode()
+        req = urllib.request.Request(
+            issuer + "/protocol/openid-connect/token",
+            data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
         with urllib.request.urlopen(req, timeout=6) as r:
             fresh = json.load(r)
     except Exception:
         return False
-    if not fresh.get("access_token"):
+    access = fresh.get("access_token") if isinstance(fresh, dict) else None
+    if not (isinstance(access, str) and access):
         return False
-    d["access_token"] = fresh["access_token"]
-    if fresh.get("refresh_token"):
-        d["refresh_token"] = fresh["refresh_token"]
+    # The exchange may have revoked the old refresh token, so from here a bad
+    # field is skipped on its own and the new tokens still reach write_back.
+    d["access_token"] = access
+    rotated = fresh.get("refresh_token")
+    if isinstance(rotated, str) and rotated:
+        d["refresh_token"] = rotated
     if fresh.get("expires_in"):
-        d["expires_at"] = time.time() + float(fresh["expires_in"])
+        # An unusable lifetime keeps the old expires_at, so the next hook
+        # refreshes again. Infinity and NaN would be saved as invalid JSON.
+        try:
+            lifetime = float(fresh["expires_in"])
+            if math.isfinite(lifetime):
+                d["expires_at"] = time.time() + lifetime
+        except (TypeError, ValueError, OverflowError):
+            pass
     # The refreshed token is still good for this process even if the write
     # fails, so do not report failure.
     write_back(d)
