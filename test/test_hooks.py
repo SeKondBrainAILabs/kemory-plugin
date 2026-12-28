@@ -7521,5 +7521,75 @@ class MinimumPythonTest(unittest.TestCase):
                 self.assertRegex(self.read(rel), r"`python3` \(3\.9 or newer")
 
 
+class GlobCharactersInPathTest(LocalServerTest):
+    """A home or cache path holding `[x]` is a literal path, not a pattern."""
+
+    SLUG = "mcp-logs-plugin-kemory-kemory"
+
+    def env(self, home, **extra):
+        e = clean_env(drop_entrypoint=True)
+        e.pop("XDG_CACHE_HOME", None)
+        e.update({"HOME": str(home), "CLAUDE_PROJECT_DIR": str(home),
+                  "KEMORY_URL": "http://127.0.0.1:1", "KEMORY_API_KEY": "k",
+                  "KEMORY_AUTO_CAPTURE": "1"})
+        e.update(extra)
+        return e
+
+    def make_log_dir(self, cache):
+        log = cache / "claude-cli-nodejs" / "-some-project" / self.SLUG
+        log.mkdir(parents=True)
+        return log
+
+    def status(self, home, **extra):
+        skipped = home / ".claude" / "mcp-needs-auth-cache.json"
+        skipped.parent.mkdir(parents=True, exist_ok=True)
+        skipped.write_text(json.dumps({"plugin:kemory:kemory": {
+            "timestamp": int((time.time() - 120) * 1000), "id": "x"}}))
+        return run_with_timeout([str(SCRIPTS / "status.sh")], input="{}",
+                                text=True, capture_output=True,
+                                env=self.env(home, **extra)).stdout
+
+    def session_start_message(self, home):
+        d = home / ".claude/plugins/marketplaces/kemory/.claude-plugin"
+        d.mkdir(parents=True)
+        (d / "marketplace.json").write_text(json.dumps(
+            {"plugins": [{"name": "kemory", "version": "99.0.0"}]}))
+        r = run_with_timeout([str(SCRIPTS / "session-start.sh")], input="{}",
+                             text=True, capture_output=True, env=self.env(home))
+        return json.loads(r.stdout or "{}").get("systemMessage", "")
+
+    # The plain-path controls prove that only the brackets make a difference.
+
+    def test_status_finds_the_log_dir_under_a_plain_cache_path(self):
+        cache = pathlib.Path(self.home) / "cache-x"
+        log = self.make_log_dir(cache)
+        out = self.status(pathlib.Path(self.home), XDG_CACHE_HOME=str(cache))
+        self.assertIn(str(log), out)
+
+    def test_status_finds_the_log_dir_under_a_bracketed_cache_path(self):
+        cache = pathlib.Path(self.home) / "cache[x]"
+        log = self.make_log_dir(cache)
+        out = self.status(pathlib.Path(self.home), XDG_CACHE_HOME=str(cache))
+        self.assertIn("SKIPPING", out)
+        self.assertIn(str(log), out)
+
+    def test_stale_version_notice_under_a_plain_home(self):
+        home = pathlib.Path(self.home) / "home-x"
+        self.assertIn("99.0.0 available", self.session_start_message(home))
+
+    def test_stale_version_notice_under_a_bracketed_home(self):
+        home = pathlib.Path(self.home) / "home[x]"
+        self.assertIn("99.0.0 available", self.session_start_message(home))
+
+    def test_status_ignores_a_log_dir_that_only_matches_the_cache_path_as_a_pattern(self):
+        home = pathlib.Path(self.home)
+        log = self.make_log_dir(home / "cache*x")
+        other = self.make_log_dir(home / "cache-other-x")
+        os.utime(log, (1_000_000_000, 1_000_000_000))
+        out = self.status(home, XDG_CACHE_HOME=str(home / "cache*x"))
+        self.assertIn(str(log), out)
+        self.assertNotIn(str(other), out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
