@@ -23,6 +23,7 @@ import re
 # The assignment is ':', '=' or '=>' (PHP arrays, Ruby hashes, Perl's fat
 # comma). A JavaScript arrow function whose parameter is a keyword
 # (`token => token.trim()`) is redacted too: a missed password is worse.
+# Go's ':=' is not one of SECRET's separators: DECLARED, further down, takes it.
 _KEYWORD = (
     r'(?:api[_-]?key|api[_-]?token|access[_-]?token|auth[_-]?token|token'
     r'|secret[a-z0-9_-]{0,24}?key|private[_-]?key|access[_-]?key|account[_-]?key'
@@ -158,18 +159,45 @@ _DEEP_SEP = (
 )
 
 
-def _suffixed(sep):
+def _suffixed(sep, value=_VALUE):
     return re.compile(
         r'(?:API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN)' + _SUFFIX + sep
-        + r'(?![0-9]{1,64}(?![^\s"\',;}]))' + _VALUE
+        + r'(?![0-9]{1,64}(?![^\s"\',;}]))' + value
         + r'|(?:API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD'
-        r'|PASSWD|PWD)' + _SUFFIX + sep + _VALUE
+        r'|PASSWD|PWD)' + _SUFFIX + sep + value
     )
 
 
 SUFFIXED = _suffixed(_SEP)
 DEEP_SUFFIXED = _suffixed(_DEEP_SEP)
 DEEP_SECRET = re.compile(r'(?i)' + _KEYWORD + _DEEP_SEP + _VALUE)
+
+# Go's short variable declaration, password := "...". These are their own
+# patterns, unioned in redact(), because ':=' added to the separators above
+# loses redactions: in token := &oauth2.Token{AccessToken: "..."} the match
+# would start at the outer name, take 'AccessToken:' and leave the value. One
+# set covers plain text and JSON nested in JSON (see _DEEP_SEP).
+#
+# The value may sit inside a []byte(...), [N]byte(...), []rune(...) or
+# string(...) conversion, two deep. Other calls are not matched.
+_GO_CALLS = (
+    r'(?:(?:\[[0-9]{0,8}\](?:byte|rune)|string)\('
+    + _DEEP_SPACE + r'{0,16}){1,2}'
+)
+_GO_CONVERSION = r'(?:' + _GO_CALLS + r'\\{0,32})?'
+_DECL_SEP = (
+    r'\\{0,32}["\']?' + _DEEP_WS + r':=' + _DEEP_WS + r'\\{0,32}'
+    + _GO_CONVERSION
+)
+# A one-line backtick string goes whole when its opening backtick follows
+# whitespace or '(', or is followed by a character that starts a value
+# (password:=`x y`). That keeps out the Markdown `token :=`, then `x`, where the
+# backtick after ':=' closes a code span and a comma or space follows it.
+_GO_VALUE = (
+    r'(?:(?:(?<=[\s(])`|`(?=[\w$@#%&^+=~]))[^`\n]{6,256}`|' + _VALUE + r')'
+)
+DECLARED = re.compile(r'(?i)' + _KEYWORD + _DECL_SEP + _GO_VALUE)
+SUFFIXED_DECLARED = _suffixed(_DECL_SEP, _GO_VALUE)
 
 # A passphrase, and an upper-case PASS name (DB_PASS=, SMTP_PASS2=, PASS=).
 # Each is its own pattern, unioned in redact(), and not a keyword of SECRET:
@@ -191,12 +219,14 @@ DEEP_SECRET = re.compile(r'(?i)' + _KEYWORD + _DEEP_SEP + _VALUE)
 # as test runners and code print them (case "PASS": return). The bare name takes
 # [ \t] and (?!=) so that 'PASS' above a line of '=====' is not an assignment.
 # Neither pattern has a _DEEP_SEP form for JSON nested in JSON.
+_PHRASE_NAME = r'pass[ _-]?phrase(?-i:' + _SUFFIX + r')?'
+_PASS = r'(?<!BY)(?<!COM)(?<!\bX)PASS'
 PASSPHRASE = re.compile(
-    r'(?i)pass[ _-]?phrase(?-i:' + _SUFFIX + r')?' + _SEP
+    r'(?i)' + _PHRASE_NAME + _SEP
     + r'(?:[^\s"\',;}=\\](?:[^\n",;}]|"[^"\n]{0,256}"){5,}|' + _VALUE + r')'
 )
 PASS_NAME = re.compile(
-    r'(?<!BY)(?<!COM)(?<!\bX)PASS(?:'
+    _PASS + r'(?:'
     r'(?:' + _SUFFIX + r'|(?<=[A-Z0-9_]PASS))' + _SEP
     + r'|\\?["\']?[ \t]*=(?!=)>?[ \t]*\\?'
     r'|\\?["\'][ \t]*:[ \t]*(?=\\?["\'])\\?'
@@ -249,12 +279,12 @@ def _escaped_quoted(names: str) -> re.Pattern:
 # SECRET's and SUFFIXED's names, then PASSPHRASE's, then PASS_NAME's. They are
 # separate patterns so that a match running from one value on to a later name
 # cannot hide that name's own match.
-ESCAPED_QUOTED = _escaped_quoted(
+_ESCAPED_NAMES = (
     r'(?:(?i:' + _KEYWORD + r')'
     r'|(?:API_?TOKEN|ACCESS_?TOKEN|AUTH_?TOKEN|TOKEN|API_?KEY|PRIVATE_?KEY'
     r'|ACCESS_?KEY|ACCOUNT_?KEY|SECRET|PASSWORD|PASSWD|PWD)' + _SUFFIX + r')'
-    + _ASSIGN
 )
+ESCAPED_QUOTED = _escaped_quoted(_ESCAPED_NAMES + _ASSIGN)
 ESCAPED_PASSPHRASE = _escaped_quoted(
     r'(?i:pass[ _-]?phrase)' + _SUFFIX + r'?' + _ASSIGN
 )
@@ -263,6 +293,28 @@ ESCAPED_PASS_NAME = _escaped_quoted(
     r'(?:' + _SUFFIX + r'|(?<=[A-Z0-9_]PASS))' + _ASSIGN
     + r'|\\?["\']?[ \t]*=(?!=)>?[ \t]*'
     r'|\\?["\'][ \t]*:[ \t]*)'
+)
+
+# The same names before Go's ':=' (see DECLARED). ':=' cannot be read as the
+# other things a bare 'PASS' stands for, so one separator serves every shape.
+PASSPHRASE_DECLARED = re.compile(r'(?i)' + _PHRASE_NAME + _DECL_SEP + _GO_VALUE)
+PASS_DECLARED = re.compile(
+    _PASS + r'(?:' + _SUFFIX + r')?' + _DECL_SEP + _GO_VALUE
+)
+
+# The ESCAPED_* patterns before ':='. Separate again: with ':=' in _ASSIGN,
+# token := "see password="ab\"..." would match at 'token', end at the inner
+# name's quote and leave the value. As in _ASSIGN, the backslashes before the
+# value belong to its quote, so this separator stops short of them.
+_ESCAPED_DECL_SEP = (
+    r'\\?["\']?' + _DEEP_WS + r':=' + _DEEP_WS + r'(?:' + _GO_CALLS + r')?'
+)
+ESCAPED_DECLARED = _escaped_quoted(_ESCAPED_NAMES + _ESCAPED_DECL_SEP)
+ESCAPED_PASSPHRASE_DECLARED = _escaped_quoted(
+    r'(?i:' + _PHRASE_NAME + r')' + _ESCAPED_DECL_SEP
+)
+ESCAPED_PASS_DECLARED = _escaped_quoted(
+    _PASS + r'(?:' + _SUFFIX + r')?' + _ESCAPED_DECL_SEP
 )
 
 # The password in scheme://user:password@host. Only group 1 is redacted, so the
@@ -287,10 +339,12 @@ URL_PASSWORD = re.compile(
 # ':', '=', '=>' (Ruby/PHP), an optional ']' after a quoted subscript
 # (headers['Authorization'] =), ',' after a quoted name (Java
 # setRequestProperty) and whitespace before a quote (nginx proxy_set_header,
-# Apache RequestHeader). Whitespace is [ \t] so a match never crosses a line.
+# Apache RequestHeader). ':=' (Go) is accepted too: only the credential group is
+# redacted here, so it needs no pattern of its own. Whitespace is [ \t] so a
+# match never crosses a line.
 _AUTH_HEADER = (
     r'(?i)(?:(?<![a-z])|' + _AFTER_ESCAPE + r')authorization'
-    r'(?:\\{0,32}["\']?\]?[ \t]{0,16}[:=]>?|\\{0,32}["\'][ \t]{0,16},|[ \t]{1,16}(?=\\{0,32}["\']))'
+    r'(?:\\{0,32}["\']?\]?[ \t]{0,16}(?::=|[:=]>?)|\\{0,32}["\'][ \t]{0,16},|[ \t]{1,16}(?=\\{0,32}["\']))'
     r'[ \t]{0,16}\\{0,32}["\']?'
 )
 
@@ -454,10 +508,11 @@ def redact(text: str) -> str:
     # Private-key blocks go first, as their own passes: PEM-style blocks (see
     # KEY), then PuTTY .ppk bodies (see _redact_ppk). Then the union of the
     # matches of SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
-    # PASSPHRASE, PASS_NAME, the three ESCAPED_* quoted-value patterns and the
-    # four vendor key patterns, URL_PASSWORD's password group, the credential
-    # groups of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and the
-    # password group of USER_FLAG and DEEP_USER_FLAG.
+    # PASSPHRASE, PASS_NAME, DECLARED, SUFFIXED_DECLARED, PASSPHRASE_DECLARED,
+    # PASS_DECLARED, the six ESCAPED_* quoted-value patterns and the four
+    # vendor key patterns, URL_PASSWORD's password group, the credential groups
+    # of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and the password
+    # group of USER_FLAG and DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -466,8 +521,11 @@ def redact(text: str) -> str:
             m.span()
             for pattern in (
                 SECRET, DEEP_SECRET, BEARER, SK_DASHED, SUFFIXED, DEEP_SUFFIXED,
-                PASSPHRASE, PASS_NAME, ESCAPED_QUOTED, ESCAPED_PASSPHRASE,
-                ESCAPED_PASS_NAME, GITHUB_PAT, STRIPE_KEY, GOOGLE_API_KEY, GITLAB_PAT,
+                PASSPHRASE, PASS_NAME, DECLARED, SUFFIXED_DECLARED,
+                PASSPHRASE_DECLARED, PASS_DECLARED, ESCAPED_QUOTED,
+                ESCAPED_PASSPHRASE, ESCAPED_PASS_NAME, ESCAPED_DECLARED,
+                ESCAPED_PASSPHRASE_DECLARED, ESCAPED_PASS_DECLARED, GITHUB_PAT,
+                STRIPE_KEY, GOOGLE_API_KEY, GITLAB_PAT,
             )
             for m in pattern.finditer(text)
         ]

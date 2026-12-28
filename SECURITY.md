@@ -35,7 +35,19 @@ such a keyword, such as `<password>...</password>` or
 arguments, including `-U` and `--proxy-user`) before upload, and replaces whole PEM, OpenSSH
 and PGP private-key blocks, from the BEGIN line to the END line, and the
 private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
-`Private-MAC` line (a `.ppk` file has no BEGIN line). Secrets in JSON nested
+`Private-MAC` line (a `.ppk` file has no BEGIN line). Go `:=` declarations of
+the names above are covered, including a literal in `[]byte(...)`,
+`[]rune(...)` or `string(...)` and a one-line backtick string. What is not
+covered after `:=`, and can be sent in full: a literal wrapped in any other call
+(`token := aws.String("...")`) or in plain parentheses (`password := ("...")`),
+a string joined to another (`"abc" + "..."`, where the joined part stays in
+clear, as it does after `=`), several names declared at once
+(`user, password := "admin", "..."`), and a backtick string that spans lines or
+is longer than 256 characters; with no space after `:=`, also a backtick string
+that starts with a character such as `!` or `*` and holds a space, comma, quote,
+`;` or `}`. After `=` or `:`, a backtick string that holds a space, comma,
+quote, `;` or `}` can be sent in full too, and so can a literal inside a
+conversion or call (`password = []byte("...")`). Secrets in JSON nested
 inside JSON strings (a pasted log line), where backslash escapes stand for the
 quotes and line breaks, are covered too. What is not covered there, and is sent
 in clear: more than 32 backslashes in a row before a quote or line break, which
@@ -68,7 +80,7 @@ For passphrases and `PASS` names, these can pass through: lower- and mixed-case
 suffix (`passphrase_prod`); an unquoted `PASS:` key, and a quoted `"PASS":` key
 with an unquoted value; an unquoted passphrase from its first `,`, `;`, `}` or
 unpaired `"` on, and all of it when fewer than 6 characters come before that;
-and a value that does not directly follow the name and `:`, `=` or `=>`
+and a value that does not directly follow the name and `:`, `=`, `=>` or `:=`
 (`--passphrase <value>`, `ENV DB_PASS <value>`,
 `os.environ["DB_PASS"] = "<value>"`, `define('DB_PASS', '<value>')`,
 `Enter pass phrase for server.key: <value>`, or a Kubernetes name/value pair).
