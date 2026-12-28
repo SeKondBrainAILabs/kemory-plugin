@@ -4168,6 +4168,27 @@ class CredentialTest(LocalServerTest):
         self.assertEqual([p.name for p in creds.parent.iterdir()],
                          ["credentials-prod"], "no .tmp file left behind")
 
+    @unittest.skipIf(os.geteuid() == 0, "root can write to any directory")
+    def test_unwritable_credential_directory_still_returns_the_token(self):
+        # No temp file can be created beside the credential here, so the save
+        # fails before it starts.
+        fresh = {"access_token": "file-token", "expires_at": time.time() + 3600}
+        for name, over, tail, token in (
+                ("refresh", {}, "", "fresh-token"),
+                ("repair of a damaged file", fresh, "}}", "file-token")):
+            with self.subTest(name):
+                creds = self.write_creds(**over)
+                creds.write_text(creds.read_text() + tail)
+                before = creds.read_text()
+                creds.parent.chmod(0o500)
+                try:
+                    out = self.resolve().stdout
+                finally:
+                    creds.parent.chmod(0o700)
+                self.assertIn(f"Bearer {token}", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(creds.read_text(), before)
+
     def test_refresh_reply_without_access_token_reports_expired(self):
         creds = self.write_creds()
         before = creds.read_text()
@@ -4231,7 +4252,10 @@ class CredentialTest(LocalServerTest):
 
     def test_unusable_refresh_reply_keeps_the_old_credential(self):
         for reply in ([], "text", 7, None, True, {"access_token": 7},
-                      {"access_token": ["x"]}, {"access_token": {"a": 1}}):
+                      {"access_token": ["x"]}, {"access_token": {"a": 1}},
+                      # Text that cannot go into an HTTP header.
+                      {"access_token": "a\ud800"}, {"access_token": "caf\u00e9"},
+                      {"access_token": "a\r\nX-Other: 1"}):
             with self.subTest(reply=reply):
                 creds = self.write_creds()
                 before = creds.read_bytes()

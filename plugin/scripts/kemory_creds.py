@@ -16,11 +16,15 @@ def write_back(d):
     into one inode and left the tail of the longer write behind the shorter
     one -- a file ending in "}}" that every reader rejected.
     mkstemp creates the file 0600 and beside the original, so the rename
-    cannot cross a filesystem boundary.
+    cannot cross a filesystem boundary. It fails when the directory is not
+    writable; like any failed write, that must not lose the token in hand.
     """
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CREDS) or ".",
-                               prefix="." + os.path.basename(CREDS) + ".",
-                               suffix=".tmp")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CREDS) or ".",
+                                   prefix="." + os.path.basename(CREDS) + ".",
+                                   suffix=".tmp")
+    except OSError:
+        return False
     try:
         with os.fdopen(fd, "w") as fh:
             json.dump(d, fh)
@@ -93,7 +97,10 @@ def refresh(d):
     except Exception:
         return False
     access = fresh.get("access_token") if isinstance(fresh, dict) else None
-    if not (isinstance(access, str) and access):
+    # The token goes into an HTTP header, and one that cannot be printed would
+    # be saved here and then crash every hook that reads it back.
+    if not (isinstance(access, str) and access
+            and access.isascii() and access.isprintable()):
         return False
     # The exchange may have revoked the old refresh token, so from here a bad
     # field is skipped on its own and the new tokens still reach write_back.
