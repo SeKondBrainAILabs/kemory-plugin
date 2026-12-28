@@ -1057,6 +1057,15 @@ class HookTest(LocalServerTest):
         "if passphrase == None:",
         '{"passphrase":null,"user":"bob"}',
         "Enter pass phrase for server.key:",
+        # Go declarations that hold no secret.
+        "TOKEN_COUNT := 123456",
+        "token_count := 123456",
+        'token := ""',
+        "token := nil",
+        # Markdown that mentions ':=': the backtick after it closes a code span.
+        "use `token :=`, then `x` here",
+        "use `token:=` and then `x` here",
+        "**`token :=`** then `x` here",
     ]
 
     def _captured(self, line):
@@ -1337,6 +1346,158 @@ class HookTest(LocalServerTest):
                 Recorder.posts.clear()
                 self.recall(prompt=f"why does {line} get a 401")
                 self.assertNotIn(value, self.searches()[0]["query"])
+
+    # Go's short variable declaration is an assignment like '=' and '=>'.
+    GO_WALRUS_SECRETS = [
+        ('password := "' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ('token := "' + "abcdefgh" + 'ijklmnop1234"', "abcdefghijklmnop1234"),
+        ('dbPassword := "' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ("apiKey := '" + "abcdefgh" + "ijklmnop1234'", "abcdefghijklmnop1234"),
+    ]
+
+    def test_capture_redacts_values_after_go_short_declarations(self):
+        for line, value in self.GO_WALRUS_SECRETS:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_prompt_recall_redacts_values_after_go_short_declarations(self):
+        for line, value in self.GO_WALRUS_SECRETS:
+            with self.subTest(line=line):
+                Recorder.posts.clear()
+                self.recall(prompt=f"why does {line} get a 401")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_redacts_every_keyword_after_a_go_short_declaration(self):
+        names = [
+            "api_key", "apikey", "api-key", "api_token", "access_token",
+            "accessToken", "auth_token", "token", "secret_access_key",
+            "private_key", "access_key", "account_key", "secret", "password",
+            "passwd", "pwd", "passphrase", "PASS",
+        ] + self.SUFFIXED_KEYWORDS
+        for name in names:
+            for line in (name + ' := "valueabc123"', name + ':="valueabc123"',
+                         name + " := `value,abc 123`",
+                         name + ":=`value,abc 123`"):
+                with self.subTest(line=line):
+                    lines = self._captured(line).strip().splitlines()
+                    self.assertEqual(lines[-1], "- [REDACTED]")
+
+    def test_capture_redacts_go_short_declaration_shapes(self):
+        value = "hunter2" + "secretvalue"
+        basic = "dXNlcjpw" + "YXNzd29yZA=="
+        cases = [
+            # A literal inside a byte, rune or string conversion.
+            ('secret := []byte("' + value + '")', "[REDACTED])"),
+            ("jwtSecret := []byte(`" + value + "`)", "jwt[REDACTED])"),
+            ('DB_PASSWORD_PROD := []byte("' + value + '")', "DB_[REDACTED])"),
+            ('secret := [32]byte([]byte("' + value + '"))', "[REDACTED]))"),
+            ('secret := []rune("' + value + '")', "[REDACTED])"),
+            ('password := string("' + value + '")', "[REDACTED])"),
+            ('secret := []byte("correct horse ' + 'battery")', "[REDACTED])"),
+            # One-line backtick strings go whole, from 6 characters on.
+            ("password := `the quick brown fox`", "[REDACTED]"),
+            ("password:=`the quick brown fox`", "[REDACTED]"),
+            ("password := `Tr0,ub4dor" + "and3xyz`", "[REDACTED]"),
+            ('password := `a"b;c}d,e f`', "[REDACTED]"),
+            ("password:=`$ecret pass,word`", "[REDACTED]"),
+            ("secret := []byte(`Tr0ub4dor," + "and-3-xyz`)", "[REDACTED])"),
+            ("password := string(`the quick brown fox`)", "[REDACTED])"),
+            ("DB_PASSWORD_PROD := `Tr0,ub4dor" + "and3xyz`", "DB_[REDACTED]"),
+            ("password := `the quick brown fox` + suffix", "[REDACTED] + suffix"),
+            ("password := `ab cde`", "[REDACTED]"),
+            ("password := `ab cd`", "password := `ab cd`"),
+            # Other shapes.
+            ('password := \\"' + value + '\\"', "[REDACTED]"),
+            ("DB_PASSWORD_PROD := " + value, "DB_[REDACTED]"),
+            ("DB_PASSWORD_PROD := 12345678", "DB_[REDACTED]"),
+            ('password := "correct horse ' + 'battery"', "[REDACTED]"),
+            ('authorization := "Basic ' + basic + '"',
+             'authorization := "Basic [REDACTED]"'),
+            ('authorization := "Token ' + value + '"',
+             'authorization := "Token [REDACTED]"'),
+            ('password := "abc123"', "[REDACTED]"),
+            ('password := "abc12"', 'password := "abc12"'),
+            # Passphrase and PASS names, whose rules are separate.
+            ('GPG_PASSPHRASE := "correct horse ' + 'battery"', "GPG_[REDACTED]"),
+            ('DB_PASS := "' + value + '"', "DB_[REDACTED]"),
+            ("DBPASS := `correct horse " + "battery`", "DB[REDACTED]"),
+            ('SMTP_PASS2 := []byte("' + value + '")', "SMTP_[REDACTED])"),
+            ('BYPASS := "enabled"', 'BYPASS := "enabled"'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_capture_redacts_go_short_declarations_in_nested_json(self):
+        value = "hunter2" + "secretvalue"
+        basic = "dXNlcjpw" + "YXNzd29yZA=="
+        cases = [
+            ('password := "' + value + '"', value),
+            ('secret := []byte("' + value + '")', value),
+            ('DB_PASSWORD_PROD := []byte("' + value + '")', value),
+            ('password := "correct horse ' + 'battery"', "battery"),
+            ("password := `the quick brown fox`", "fox"),
+            ("secret := []byte(\n\t`the quick brown fox`)", "fox"),
+            ('authorization := "Basic ' + basic + '"', basic),
+            ('DB_PASS := "' + value + '"', value),
+            ('passphrase := "correct horse ' + 'battery"', "battery"),
+        ]
+        for line, secret in cases:
+            text = json.dumps({"msg": "log\n" + line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    content = self._captured(text)
+                    self.assertNotIn(secret, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_go_declaration_does_not_hide_the_secret_inside_its_value(self):
+        value = "hunter2" + "secretvalue"
+        for before, after in (
+            ('token := &oauth2.Token{AccessToken: "', '"}'),
+            ('token := login(password="', '")'),
+            ('secret := Config{Password: "', '"}'),
+            ('TOKEN_RO := fetch(DB_PASSWORD_PROD="', '")'),
+            ('secret := []byte(cfg{Password: "', '"})'),
+            ('token := `x password="', '"'),
+        ):
+            with self.subTest(line=before):
+                self.assertNotIn(value, self._captured(before + value + after))
+
+    def test_prompt_recall_go_declaration_pattern_is_bounded(self):
+        # Long gaps, repeated conversions, escape runs and backtick strings
+        # that never close. The hook payload stays under 128 KiB: JSON doubles
+        # every backslash.
+        bs = "\\"
+        prompts = [
+            ("token :=" + " " * 40) * 2300,
+            "token :=" + " " * 110000 + '"',
+            ("TOKEN_A" + " " * 40 + ":=" + " " * 40) * 1200,
+            ("authorization :=" + " " * 16) * 3500,
+            ("token := []byte(" + " " * 16) * 3400,
+            "token := " + "[]byte(" * 15000,
+            ("token :=" + (bs + "n") * 250) * 145,
+            ("token := []byte(" + bs * 31) * 1500,
+            ("token := `" + "a " * 120) * 440,
+            ("TOKEN_A:=`" + "a " * 120) * 440,
+            ("passphrase" + " " * 40 + ":=" + " " * 40) * 1100,
+            ("passphrase:=`" + "a " * 120) * 420,
+            ("DB_PASS" + " " * 40 + ":=" + " " * 40) * 1150,
+            ("DB_PASS:=`" + "a " * 120) * 440,
+            "PASS_" * 22000,
+        ]
+        for n, prompt in enumerate(prompts):
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                self.assertLessEqual(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"walrus{n}")
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     # Environment-style names that end in KEY, and passwords inside connection
     # URLs. Values are built by concatenation so the repo holds no complete
