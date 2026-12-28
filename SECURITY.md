@@ -39,7 +39,9 @@ private part of PuTTY `.ppk` keys, from the `Private-Lines` header through the
 the names above are covered, including a literal in `[]byte(...)`,
 `[]rune(...)` or `string(...)` and a one-line backtick string. What is not
 covered after `:=`, and can be sent in full: a literal wrapped in any other call
-(`token := aws.String("...")`), several names declared at once
+(`token := aws.String("...")`) or in plain parentheses (`password := ("...")`),
+a string joined to another (`"abc" + "..."`, where the joined part stays in
+clear, as it does after `=`), several names declared at once
 (`user, password := "admin", "..."`), and a backtick string that spans lines or
 is longer than 256 characters; with no space after `:=`, also a backtick string
 that starts with a character such as `!` or `*` and holds a space, comma, quote,
