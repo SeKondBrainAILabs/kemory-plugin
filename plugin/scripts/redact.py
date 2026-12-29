@@ -317,6 +317,51 @@ ESCAPED_PASS_DECLARED = _escaped_quoted(
     _PASS + r'(?:' + _SUFFIX + r')?' + _ESCAPED_DECL_SEP
 )
 
+# The first line of a YAML block value: a name, ':', a '|' or '>' marker, then
+# an indented line. These are their own patterns, unioned in redact(), because a
+# marker added to the separators above would let one match swallow a later name
+# and leak its value. Only that line is redacted, and it is read in a lookahead,
+# so a name on it ('token: |' under 'password: |') is still found. A space or tab
+# must follow ':', as YAML requires, and '=' is not accepted: it would reach
+# shell pipes. Not matched: later lines of the block, a first line under 6
+# characters, a tag or anchor before the marker, a prefix before the value
+# (diff '+', quote '>'), the marker on its own line and a lone CR as the line
+# break (SECURITY.md has the full list). Every quantifier before the value is
+# bounded.
+_BLOCK_NAMES = (
+    r'(?:' + _ESCAPED_NAMES + r'|(?i:' + _PHRASE_NAME + r')|'
+    + _PASS + r'(?:' + _SUFFIX + r')?)'
+)
+_BLOCK_KEY = _BLOCK_NAMES + r'\\{0,32}["\']?[ \t]{0,16}:[ \t]{1,64}'
+YAML_BLOCK = re.compile(
+    _BLOCK_KEY + r'[|>](?:[+-][1-9]?|[1-9][+-]?)?'
+    r'(?:[ \t]{1,64}#[^\r\n]{0,256}|[ \t]{0,64})'
+    r'(?:\r?\n[ \t]{0,256}){0,8}\r?\n[ \t]{1,256}(?=([^\s][^\r\n]{5,}))'
+)
+
+# The same in JSON text, one or more strings deep, where the line break is a
+# backslash-n with b backslashes. Go and .NET write '>' as \u003e, and .NET
+# writes '+' as \u002B. The value ends at a line break with the same
+# backslashes, or at a quote, \n or \r with fewer. Any other escape with fewer
+# backslashes (\u0026, \/) is part of the value: an outer encoder wrote it. A
+# comment takes a run of backslashes only with a next character other than r or
+# n, or it would run over the escaped line break. In the value, a run is one
+# piece and takes a quote with it, but not another character: 'abc\de' is six.
+_DEEP_SIGN = r'(?:[+-]|\\{1,32}u002[bB])'
+_DEEP_CHAR = (
+    r'(?!(?P=b)[rn])(?P=b)\\{0,64}(?:"|(?=[^"\\\r\n]))'
+    r'|(?!(?P=b))\\{1,32}[^"\\rn\r\n]'
+)
+DEEP_YAML_BLOCK = re.compile(
+    _BLOCK_KEY + r'(?:[|>]|\\{1,32}u003[eE])'
+    r'(?:' + _DEEP_SIGN + r'[1-9]?|[1-9]' + _DEEP_SIGN + r'?)?'
+    r'(?:[ \t]{1,64}#(?:[^\\\r\n]|\\{1,64}[^\\rn\r\n]){0,256}|[ \t]{0,64})'
+    r'(?P<b>\\{1,32})(?:r(?P=b))?n'
+    r'(?:[ \t]{0,256}(?P=b)(?:r(?P=b))?n){0,8}[ \t]{1,256}'
+    r'(?=(?P<v>(?:[^"\\\s]|' + _DEEP_CHAR + r')'
+    r'(?:[^"\\\r\n]|' + _DEEP_CHAR + r'){5,}))'
+)
+
 # The password in scheme://user:password@host. Only group 1 is redacted, so the
 # user and host stay readable: Python's lookbehind must be fixed-width, and a
 # .sub pass with this pattern would eat the whole URL, so redact() takes
@@ -511,8 +556,9 @@ def redact(text: str) -> str:
     # PASSPHRASE, PASS_NAME, DECLARED, SUFFIXED_DECLARED, PASSPHRASE_DECLARED,
     # PASS_DECLARED, the six ESCAPED_* quoted-value patterns and the four
     # vendor key patterns, URL_PASSWORD's password group, the credential groups
-    # of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group and the password
-    # group of USER_FLAG and DEEP_USER_FLAG.
+    # of AUTH_BASIC and AUTH_TOKEN, XML_ELEMENT's text group, the value line of
+    # YAML_BLOCK and DEEP_YAML_BLOCK and the password group of USER_FLAG and
+    # DEEP_USER_FLAG.
     # When only SECRET matches, this equals
     # SECRET.sub(PLACEHOLDER, _redact_ppk(KEY.sub(PLACEHOLDER, text))).
     text = _redact_ppk(KEY.sub(PLACEHOLDER, text))
@@ -533,6 +579,8 @@ def redact(text: str) -> str:
         + [m.span(1) for m in AUTH_BASIC.finditer(text)]
         + [m.span(1) for m in AUTH_TOKEN.finditer(text)]
         + [m.span(1) for m in XML_ELEMENT.finditer(text)]
+        + [m.span(1) for m in YAML_BLOCK.finditer(text)]
+        + [m.span("v") for m in DEEP_YAML_BLOCK.finditer(text)]
         + [
             m.span(m.lastindex)
             for pattern in (USER_FLAG, DEEP_USER_FLAG)

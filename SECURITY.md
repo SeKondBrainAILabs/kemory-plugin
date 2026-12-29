@@ -94,6 +94,26 @@ or a typed-out `\n` or `\t` between the name and the value, can pass through.
 For every other name, an unquoted value can pass through from its first space,
 `,`, `;`, `}` or quote on, and all of it when fewer than 6 characters come
 before that (`DB_PASS=p@s,sw0rd123`).
+
+The first line of a YAML block value (`password: |` or `>` above an indented
+line) is replaced whole, spaces and punctuation included, for the names above,
+`PASS:` too, also inside JSON strings; the limits above on unquoted values do not
+apply to that line. What is not covered, and can be sent in clear: the later
+lines of the block, and all of it when the first line has fewer than 6
+characters; a tag or anchor before the marker (`!!str |`, `&pw |`); a prefix
+before the value (a diff's `+`, a quoted reply's `>`, a line number); the marker
+on its own line under the name; a marker comment over 256 characters, more than 8
+blank lines, or more spaces than the pattern allows (16 before `:`, 64 before or
+after the marker, 256 of indent or on a blank line); and a line break that is a
+lone CR. In JSON text these are not covered either: an escaped tab next to the
+marker or on a blank line under it; a value line indented with a tab; a marker
+comment holding a typed `\n` or `\r`, or
+ending in a backslash when the line break is CRLF or a blank line follows; a line
+break written `\u000a`; quotes around the name written `\u0022` or `\u0027`; a
+6-character first line with two backslashes in a row; in a single-quoted string,
+the rest of the value from a raw `"` on; five strings deep, the rest of a value
+from three backslashes in a row on (six deep, from two); and anything seven or
+more strings deep.
 If you work with sensitive material, leave capture disabled.
 
 **Local state.** The files the plugin writes under `~/.kemory/`, and what each
