@@ -49,11 +49,14 @@ that starts with a character such as `!` or `*` and holds a space, comma, quote,
 quote, `;` or `}` can be sent in full too, and so can a literal inside a
 conversion or call (`password = []byte("...")`). Secrets in JSON nested
 inside JSON strings (a pasted log line), where backslash escapes stand for the
-quotes and line breaks, are covered too. What is not covered there, and is sent
+quotes and line breaks, are covered too. A quoted value that itself contains a
+double quote (written `\"`) is covered in plain JSON and in JSON inside one
+string. What is not covered there, and is sent
 in clear: more than 32 backslashes in a row before a quote or line break, which
 JSON nested more than four further levels can reach; quotes written as
-`\u0022`; a password that itself contains a double quote; a secret whose own
-`/` is written `\/`; an escaped
+`\u0022`; the rest of such a value, from its double quote on, in JSON two or more
+strings deep, where a quoted part of the log message counts as one
+(`{"log": "body=\"{...}\""}`); a secret whose own `/` is written `\/`; an escaped
 tab or line break (a typed-out `\t` or `\n`) between a scheme word and what
 follows it, as in `Bearer\n<token>`, `Authorization:\tBasic <credential>` and
 `Basic\t<credential>`; and a typed-out `\t` between `-u` and its argument. This is
@@ -74,7 +77,8 @@ After `-u` and the other flags above, these can pass through too: a key used as
 the user name with an empty password (`-u mykey:`), an all-digit pair
 (`-u 1234:5678`), a password shaped like a placeholder or variable (`{...}`,
 `<...>`, `${...`, `$(...`, `$UPPER_CASE`), and a user name or password with
-unusual quoting or backslash escapes.
+unusual quoting or backslash escapes, such as a double quote inside a
+double-quoted `user:password` when the command is in a JSON string.
 For passphrases and `PASS` names, these can pass through: lower- and mixed-case
 `PASS` names (`db_pass`, `dbPass`) and a passphrase name with a lower-case
 suffix (`passphrase_prod`); an unquoted `PASS:` key, and a quoted `"PASS":` key
