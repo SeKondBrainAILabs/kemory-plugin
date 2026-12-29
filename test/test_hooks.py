@@ -2541,6 +2541,30 @@ class HookTest(LocalServerTest):
                 self.assertEqual(self._captured_turn("log: " + once),
                                  "log: " + once.replace(secret, "[REDACTED]"))
 
+    def test_capture_redacts_yaml_block_values_holding_backslashes_in_json(self):
+        # Six characters or more: each backslash counts once, also before a
+        # quote, and the line after a value that ends in one is kept.
+        bs = "\\"
+        values = [
+            "ab" + bs + '"cd',
+            "ab" + bs * 2 + '"cd',
+            "ab" + bs * 3 + "cd",
+            "ab" + bs * 2 + "cd",
+            "abcde" + bs,
+            "abcdef" + bs * 2 + '"ghi',
+        ]
+        for brk in ("\n", "\r\n"):
+            for value in values:
+                text = {"msg": f"password: |{brk}  {value}{brk}user: bob"}
+                end = brk
+                for depth in range(1, 7):
+                    text = json.dumps(text)
+                    end = json.dumps(end)[1:-1]
+                    with self.subTest(value=value, brk=brk, depth=depth):
+                        turn = self._captured_turn("log: " + text)
+                        self.assertNotIn("ab", turn)
+                        self.assertIn("[REDACTED]" + end + "user: bob", turn)
+
     def test_yaml_block_values_from_other_json_encoders_are_redacted(self):
         # json.dumps never writes \u0026, \u003e or \/, so these are literals:
         # what Go, PHP and .NET encoders put around or inside the block.
@@ -2595,12 +2619,14 @@ class HookTest(LocalServerTest):
             "password: |" + (bs + "n" + " " * 200) * 9,
             "password: |" + bs * 2 + "n  " + amp * 40,
             "password: " + bs * 31 + "u003e" + bs * 32 + "u002b",
+            "password: |" + bs + "n  " + bs * 8 + '"',
         ]
         prompts = [u * (112_000 // (len(json.dumps(u)) - 2)) for u in units]
         # One opener each, with no line end after it.
         prompts += [
             "password: | #" + bs * 56000,
             "password: |" + bs * 2 + "n  " + amp * 16000,
+            "password: |" + bs + "n  " + bs * 56000,
         ]
         for i, prompt in enumerate(prompts):
             with self.subTest(prompt=prompt[:40], length=len(prompt)):

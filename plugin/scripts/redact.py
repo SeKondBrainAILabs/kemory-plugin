@@ -345,11 +345,13 @@ YAML_BLOCK = re.compile(
 # backslashes, or at a quote, \n or \r with fewer. Any other escape with fewer
 # backslashes (\u0026, \/) is part of the value: an outer encoder wrote it. A
 # comment takes a run of backslashes only with a next character other than r or
-# n, or it would run over the escaped line break. In the value, a run is one
-# piece and takes a quote with it, but not another character: 'abc\de' is six.
+# n, or it would run over the escaped line break. In the value, an escaped
+# backslash is 2b backslashes and one piece, so 'abc\de' is six. What is left of
+# a run is one more piece, and takes a quote with it but not another character.
 _DEEP_SIGN = r'(?:[+-]|\\{1,32}u002[bB])'
 _DEEP_CHAR = (
-    r'(?!(?P=b)[rn])(?P=b)\\{0,64}(?:"|(?=[^"\\\r\n]))'
+    r'(?P=b){2}'
+    r'|(?!(?P=b)[rn])(?P=b)\\{0,31}(?:"|(?=[^"\\\r\n]))'
     r'|(?!(?P=b))\\{1,32}[^"\\rn\r\n]'
 )
 DEEP_YAML_BLOCK = re.compile(
