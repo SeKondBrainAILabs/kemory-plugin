@@ -90,6 +90,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
     memories_status: int = 201
     get_status: int = 200
     # Body for GET /api/v1/agents; None serves get_payload like any other GET.
+    # bytes are sent as they are, for a reply that is not JSON.
     agents_payload = None
     # kemory_whoami structuredContent served on /mcp/v1; None leaves that path
     # to the default reply, as when the server cannot name the organisation.
@@ -151,7 +152,7 @@ class Recorder(http.server.BaseHTTPRequestHandler):
         body = Recorder.get_payload
         if self.path.startswith("/api/v1/agents") and Recorder.agents_payload is not None:
             body = Recorder.agents_payload
-        self.wfile.write(json.dumps(body).encode())
+        self.wfile.write(body if isinstance(body, bytes) else json.dumps(body).encode())
 
     def log_message(self, *a):
         pass
@@ -454,6 +455,91 @@ class HookTest(LocalServerTest):
         self.assertIn("turns 6-8)", body["content"])
         self.assertNotIn("burst-turn-05", body["content"])
         self.assertIn("burst-turn-06", body["content"])
+
+    def test_capture_non_numeric_max_turns_uses_the_default_of_12(self):
+        body = self._capture_burst(15, KEMORY_CAPTURE_MAX_TURNS="abc")
+        self.assertEqual(body["metadata"]["turns"], 12)
+        self.assertIn("turns 4-15)", body["content"])
+
+    # --- hook payload and credential guard (hook_request.py) --------------
+    def sending_hook_payloads(self):
+        """A payload for each sending hook that makes it send a request."""
+        return {
+            "capture": {"session_id": "s",
+                        "transcript_path": self.transcript("add retries")},
+            "prompt-recall": {"session_id": "s",
+                              "prompt": "how do we deploy the billing service"},
+        }
+
+    def run_sending_hook(self, cmd, stdin, **env):
+        Recorder.posts.clear()
+        return run_with_timeout(cmd, input=stdin, text=True, capture_output=True,
+                                env=self.env(**env))
+
+    def run_sending_program(self, hook, hook_input, auth_header):
+        """Run the hook's Python program, whose exit status and stderr the shell
+        wrapper would hide."""
+        program = SCRIPTS / f"{hook.replace('-', '_')}.py"
+        return self.run_sending_hook(
+            [sys.executable, str(program)], "",
+            KEMORY_SCRIPT_DIR=str(SCRIPTS), PYTHONDONTWRITEBYTECODE="1",
+            KEMORY_BASE_URL=f"http://127.0.0.1:{self.port}",
+            KEMORY_AUTH_HEADER=auth_header, KEMORY_NAMESPACE="user:sessions",
+            HOOK_INPUT=hook_input)
+
+    def test_sending_hooks_stay_silent_on_a_payload_that_is_not_json(self):
+        for hook, payload in self.sending_hook_payloads().items():
+            cmd = [str(SCRIPTS / f"{hook}.sh")]
+            truncated = json.dumps(payload)[:-1]
+            for stdin in ("not json", truncated, ""):
+                with self.subTest(hook=hook, stdin=stdin):
+                    r = self.run_sending_hook(cmd, stdin, KEMORY_API_KEY="k")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout, "")
+                    self.assertEqual(Recorder.posts, [])
+            with self.subTest(hook=hook, stdin="valid"):
+                self.run_sending_hook(cmd, json.dumps(payload), KEMORY_API_KEY="k")
+                self.assertEqual(len(Recorder.posts), 1)
+
+    def test_sending_programs_exit_cleanly_on_a_payload_that_is_not_json(self):
+        for hook in self.sending_hook_payloads():
+            with self.subTest(hook=hook):
+                r = self.run_sending_program(hook, "not json", "X-API-Key: k")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(Recorder.posts, [])
+
+    def test_sending_programs_exit_cleanly_on_a_payload_that_is_not_an_object(self):
+        for hook in self.sending_hook_payloads():
+            for payload in ("[]", "null"):
+                with self.subTest(hook=hook, payload=payload):
+                    r = self.run_sending_program(hook, payload, "X-API-Key: k")
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                    self.assertEqual(Recorder.posts, [])
+
+    def test_local_programs_exit_cleanly_on_a_payload_that_is_not_an_object(self):
+        programs = (
+            (["store_nudge.py"], ""),
+            (["rate_reminder.py"], "unknown 0\n"),
+            (["session_start.py", "payload-cwd"], "\n"),
+        )
+        for (name, *args), expected in programs:
+            for payload in ("[]", "null", '"text"', "1"):
+                with self.subTest(program=name, payload=payload):
+                    r = run_with_timeout(
+                        [sys.executable, str(SCRIPTS / name), *args],
+                        input=payload, text=True, capture_output=True,
+                        env=self.env(KEMORY_SCRIPT_DIR=str(SCRIPTS), HOOK_INPUT=payload,
+                                     PYTHONDONTWRITEBYTECODE="1"))
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, expected, ""))
+
+    def test_sending_programs_send_nothing_with_an_empty_credential(self):
+        for hook, payload in self.sending_hook_payloads().items():
+            with self.subTest(hook=hook):
+                r = self.run_sending_program(hook, json.dumps(payload), "X-API-Key: ")
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+                self.assertEqual(Recorder.posts, [])
+                self.run_sending_program(hook, json.dumps(payload), "X-API-Key: k")
+                self.assertEqual(len(Recorder.posts), 1)
 
     def test_capture_window_label_counts_from_the_captured_mark(self):
         t = self.transcript("burst-turn-01", "burst-turn-02", "burst-turn-03")
@@ -934,6 +1020,68 @@ class HookTest(LocalServerTest):
         "Authorization: Basic authentication is weak",
         "Authorization: Basic Authentication is weak",
         "Authorization: Basic YOUR_CREDENTIALS_HERE",
+        # The Token scheme in ordinary sentences, with placeholders, and a value
+        # one character short of the minimum.
+        "Authorization: token expired",
+        "Authorization: Token expired: sign in again",
+        "Authorization: token missing/invalid",
+        "Authorization: Token Authentication is off",
+        "Authorization: Token $API_TOKEN1",
+        "Authorization: Token <token1>",
+        'headers={"Authorization": f"Token {token1}"}',
+        "Authorization: Token {token1}",
+        "Authorization: Token YOUR_TOKEN_HERE",
+        "Authorization: token\nabcdef123456 is the build",
+        "Authorization: Token abc12",
+        # XML element names mentioned in a sentence, or that only hold a keyword
+        # without ending in it.
+        "add a <password> element to settings.xml",
+        "the <password> goes inside <server>, before </server>",
+        "config: <tokenCount>1234567</tokenCount>",
+        "config: <maxTokens>4096000</maxTokens>",
+        "form: <label>Password required</label>",
+        "staff: <secretary>Jane Smithson</secretary>",
+        # The names of secrets in JSON nested in JSON, with no value to redact.
+        '{\\\\\\"token\\\\\\": null}',
+        '{\\\\\\"TOKEN_COUNT\\\\\\": 123456}',
+        'the \\\\\\"password\\\\\\" field is required',
+        # "pass" as test-runner output, inside other words, and passphrases
+        # that are only talked about.
+        "--- PASS: TestRedactsPassphrase (0.00s)",
+        "PASS: test/redact.test.js",
+        "XPASS: test_long_name",
+        "PASS\n====== 12 passed ======",
+        'case "PASS": return "green"',
+        "BYPASS=enabled",
+        "BYPASS_CACHE=enabled",
+        "COMPASS: northwest",
+        "first_pass: complete",
+        "TEST_PASS_COUNT=12",
+        "the passphrase is stored in vault",
+        "add a passphrase field to the form",
+        "if passphrase == None:",
+        '{"passphrase":null,"user":"bob"}',
+        "Enter pass phrase for server.key:",
+        # Go declarations that hold no secret.
+        "TOKEN_COUNT := 123456",
+        "token_count := 123456",
+        'token := ""',
+        "token := nil",
+        # Markdown that mentions ':=': the backtick after it closes a code span.
+        "use `token :=`, then `x` here",
+        "use `token:=` and then `x` here",
+        "**`token :=`** then `x` here",
+        # A YAML block marker after a name, with no secret on an indented line,
+        # and '|' as a pipe or a table border.
+        "token: |",
+        "token: |\nno indent here",
+        "the token: | is a pipe\n  indented text",
+        "password: |\n\nnot indented",
+        "| name | token: |\n| foo | bar baz |",
+        "description: |\n  long text here",
+        "token_count: |\n  long text here",
+        "COMPASS: |\n  northwest",
+        "echo $TOKEN |\n  grep foobar",
     ]
 
     def _captured(self, line):
@@ -947,10 +1095,115 @@ class HookTest(LocalServerTest):
         self.assertTrue(Recorder.posts, f"no upload for: {line!r}")
         return Recorder.posts[0][1]["content"]
 
+    def _captured_turn(self, line):
+        # The digest without its header: the one turn as it was uploaded.
+        return self._captured(line).split("cwd: unknown\n\n- ", 1)[1]
+
     def test_secrets_are_redacted(self):
         for s in self.SECRETS:
             with self.subTest(secret=s):
                 self.assertIn("[REDACTED]", self._captured(s))
+
+    # JSON inside a JSON string inside a prompt (a pasted log line whose body
+    # is itself JSON) escapes each quote as \\\".
+    DOUBLE_ESCAPED = ('the log line was {"msg": "{\\"body\\": \\"{\\\\\\"password'
+                      '\\\\\\": \\\\\\"hunter22secret\\\\\\"}\\"}"}')
+
+    def test_capture_redacts_a_double_escaped_json_password(self):
+        self.assertNotIn("hunter22secret", self._captured(self.DOUBLE_ESCAPED))
+
+    def test_prompt_recall_redacts_a_double_escaped_json_password(self):
+        self.recall(prompt=self.DOUBLE_ESCAPED + ", why does login fail")
+        self.assertNotIn("hunter22secret", self.searches()[0]["query"])
+
+    def test_capture_redacts_nested_json_secrets_at_every_depth(self):
+        cred = "YWRtaW46UzNjcmV0" + "UGFzc3cwcmQ="
+        body = "MIIEpAIBAAKCAQEA" + "q" * 60
+        ppk = "\r\n".join(["Private-Lines: 2", self.PPK_LINE, self.PPK_LAST, "end"])
+        sk = self.PREFIXED_SK_KEYS[0]
+        hexa = self.TOKEN_SCHEME_VALUE
+        cases = [
+            ({"password": "hunter22" + "secret"}, "hunter22secret"),
+            ({"password": "correct horse " + "battery"}, "battery"),
+            ({"DB_PASSWORD_PROD": "long" + "password"}, "longpassword"),
+            ({"Authorization": "Basic " + cred}, cred),
+            ({"key": "-----BEGIN RSA " + "PRIVATE KEY-----\n" + body}, body),
+            ({"ppk": ppk}, self.PPK_LAST),
+            # The message has quotes of its own: one more level of escaping.
+            ({"m": 'password="hunter22' + 'secret"'}, "hunter22secret"),
+            ({"m": '{"password": "correct horse ' + 'battery"}'}, "battery"),
+            ({"m": 'DB_PASSWORD_PROD="long' + 'password"'}, "longpassword"),
+            ({"m": '{"Authorization": "Basic ' + cred + '"}'}, cred),
+            # The header's other spellings: a comma (Java), a space (nginx).
+            ({"m": 'setRequestProperty("Authorization", "Basic ' + cred + '")'},
+             cred),
+            ({"m": 'proxy_set_header Authorization "Basic ' + cred + '";'}, cred),
+            # The Token scheme shares the header pattern.
+            ({"Authorization": "Token " + hexa}, hexa),
+            ({"m": '{"Authorization": "Token ' + hexa + '"}'}, hexa),
+            ({"m": "GET /\r\nAuthorization: Token " + hexa}, hexa),
+            # The escape before the name ends in a letter: \n, \t.
+            ({"m": "GET /\r\nAuthorization: Basic " + cred}, cred),
+            ({"m": "keys:\n" + sk}, sk[-12:]),
+            ({"m": "keys:\t" + sk}, sk[-12:]),
+            # A line break and an indent between the separator and the value.
+            ({"m": "password:\n  hunter22" + "secret"}, "hunter22secret"),
+            ({"m": "DB_PASSWORD_PROD:\r\n    long" + "password"}, "longpassword"),
+        ]
+        for obj, value in cases:
+            text = json.dumps(obj)
+            for depth in range(5):
+                with self.subTest(case=text[:30], depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_capture_redacts_every_secret_table_row_in_nested_json(self):
+        # Each row is redacted as plain text; the same row after a line break in
+        # a JSON string must be too, one level deep and three.
+        rows = (self.QUOTED_KEY_SECRETS + self.FAT_ARROW_SECRETS
+                + self.ENV_AND_URL_SECRETS + self.SUFFIXED_NAMES
+                + [(k, k[-12:]) for k in self.VENDOR_KEYS + self.PREFIXED_SK_KEYS])
+        for line, value in rows:
+            once = json.dumps({"msg": "log\n" + line})
+            for text in (once, json.dumps([json.dumps([once])])):
+                with self.subTest(text=text[:60]):
+                    self.assertNotIn(value, self._captured(text))
+
+    def test_capture_escaped_name_does_not_hide_the_assignment_after_it(self):
+        content = self._captured(
+            '\\\\\\"token\\\\\\": \\\\\\"abc... password="hunter22 ' + 'secret"')
+        self.assertNotIn("hunter22", content)
+
+    def test_prompt_recall_nested_escape_patterns_are_bounded(self):
+        # Long runs of backslashes and escaped line breaks around each name. The
+        # synchronous recall hook has a 10 s timeout, and its payload must stay
+        # under 128 KiB: JSON doubles every backslash.
+        bs = "\\"
+        prompts = [
+            bs * 55000,
+            ("password" + bs * 31) * 1600,
+            "password:" + bs * 55000,
+            ("password" + bs * 31 + '"' + " " * 40) * 950,
+            ("PASSWORD_A" + bs * 31) * 1550,
+            ("password" + (bs + "n") * 250) * 145,
+            ("password:" + (bs + "n") * 250 + '"a" ') * 140,
+            ("password:" + (bs * 31 + "n") * 250 + '"a" ') * 7,
+            ("PASSWORD_A:" + " " * 255 + '"a" ') * 400,
+            (bs + "nsk-") * 18000,
+            ("authorization" + bs * 31 + '":' + " " * 16 + bs * 31 + '"') * 700,
+            "-----BEGIN RSA " + "PRIVATE KEY-----" + (bs * 31 + "n") * 1800,
+            "Private-Lines: 999 " + (bs * 31 + "n") * 1800,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_prose_is_not_redacted(self):
         # Developer conversation says "token" and "secret" constantly; redacting
@@ -1114,6 +1367,198 @@ class HookTest(LocalServerTest):
                 self.recall(prompt=f"why does {line} get a 401")
                 self.assertNotIn(value, self.searches()[0]["query"])
 
+    # Go's short variable declaration is an assignment like '=' and '=>'.
+    GO_WALRUS_SECRETS = [
+        ('password := "' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ('token := "' + "abcdefgh" + 'ijklmnop1234"', "abcdefghijklmnop1234"),
+        ('dbPassword := "' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ("apiKey := '" + "abcdefgh" + "ijklmnop1234'", "abcdefghijklmnop1234"),
+    ]
+
+    def test_capture_redacts_values_after_go_short_declarations(self):
+        for line, value in self.GO_WALRUS_SECRETS:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_prompt_recall_redacts_values_after_go_short_declarations(self):
+        for line, value in self.GO_WALRUS_SECRETS:
+            with self.subTest(line=line):
+                Recorder.posts.clear()
+                self.recall(prompt=f"why does {line} get a 401")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_redacts_every_keyword_after_a_go_short_declaration(self):
+        names = [
+            "api_key", "apikey", "api-key", "api_token", "access_token",
+            "accessToken", "auth_token", "token", "secret_access_key",
+            "private_key", "access_key", "account_key", "secret", "password",
+            "passwd", "pwd", "passphrase", "PASS",
+        ] + self.SUFFIXED_KEYWORDS
+        for name in names:
+            for line in (name + ' := "valueabc123"', name + ':="valueabc123"',
+                         name + " := `value,abc 123`",
+                         name + ":=`value,abc 123`"):
+                with self.subTest(line=line):
+                    lines = self._captured(line).strip().splitlines()
+                    self.assertEqual(lines[-1], "- [REDACTED]")
+
+    def test_capture_redacts_go_short_declaration_shapes(self):
+        value = "hunter2" + "secretvalue"
+        basic = "dXNlcjpw" + "YXNzd29yZA=="
+        cases = [
+            # A literal inside a byte, rune or string conversion.
+            ('secret := []byte("' + value + '")', "[REDACTED])"),
+            ("jwtSecret := []byte(`" + value + "`)", "jwt[REDACTED])"),
+            ('DB_PASSWORD_PROD := []byte("' + value + '")', "DB_[REDACTED])"),
+            ('secret := [32]byte([]byte("' + value + '"))', "[REDACTED]))"),
+            ('secret := []rune("' + value + '")', "[REDACTED])"),
+            ('password := string("' + value + '")', "[REDACTED])"),
+            ('secret := []byte("correct horse ' + 'battery")', "[REDACTED])"),
+            # One-line backtick strings go whole, from 6 characters on.
+            ("password := `the quick brown fox`", "[REDACTED]"),
+            ("password:=`the quick brown fox`", "[REDACTED]"),
+            ("password := `Tr0,ub4dor" + "and3xyz`", "[REDACTED]"),
+            ('password := `a"b;c}d,e f`', "[REDACTED]"),
+            ("password:=`$ecret pass,word`", "[REDACTED]"),
+            ("secret := []byte(`Tr0ub4dor," + "and-3-xyz`)", "[REDACTED])"),
+            ("password := string(`the quick brown fox`)", "[REDACTED])"),
+            ("DB_PASSWORD_PROD := `Tr0,ub4dor" + "and3xyz`", "DB_[REDACTED]"),
+            ("password := `the quick brown fox` + suffix", "[REDACTED] + suffix"),
+            ("password := `ab cde`", "[REDACTED]"),
+            ("password := `ab cd`", "password := `ab cd`"),
+            # Other shapes.
+            ('password := \\"' + value + '\\"', "[REDACTED]"),
+            ("DB_PASSWORD_PROD := " + value, "DB_[REDACTED]"),
+            ("DB_PASSWORD_PROD := 12345678", "DB_[REDACTED]"),
+            ('password := "correct horse ' + 'battery"', "[REDACTED]"),
+            ('authorization := "Basic ' + basic + '"',
+             'authorization := "Basic [REDACTED]"'),
+            ('authorization := "Token ' + value + '"',
+             'authorization := "Token [REDACTED]"'),
+            ('password := "abc123"', "[REDACTED]"),
+            ('password := "abc12"', 'password := "abc12"'),
+            # Passphrase and PASS names, whose rules are separate.
+            ('GPG_PASSPHRASE := "correct horse ' + 'battery"', "GPG_[REDACTED]"),
+            ('DB_PASS := "' + value + '"', "DB_[REDACTED]"),
+            ("DBPASS := `correct horse " + "battery`", "DB[REDACTED]"),
+            ('SMTP_PASS2 := []byte("' + value + '")', "SMTP_[REDACTED])"),
+            ('BYPASS := "enabled"', 'BYPASS := "enabled"'),
+        ]
+        # An escaped quote does not end the value, for each family of names.
+        escaped = '"abcdef\\"' + 'hunter2secret"'
+        cases += [
+            ('password := "ab\\"' + 'cdefhunter2secret"', "[REDACTED]"),
+            ("password := " + escaped, "[REDACTED]"),
+            ("password:=" + escaped, "[REDACTED]"),
+            ("apiKey := 'abcdef\\'" + "hunter2secret'", "[REDACTED]"),
+            ("secret := []byte(" + escaped + ")", "[REDACTED])"),
+            ("secret := [32]byte([]byte(" + escaped + "))", "[REDACTED]))"),
+            ("DB_PASSWORD_PROD := " + escaped, "DB_[REDACTED]"),
+            ("GPG_PASSPHRASE := " + escaped, "GPG_[REDACTED]"),
+            ("DB_PASS := " + escaped, "DB_[REDACTED]"),
+            ("PASS := " + escaped, "[REDACTED]"),
+            # The same source line pasted as a JSON string.
+            (json.dumps("password := " + escaped), '"[REDACTED]"'),
+            (json.dumps("secret := []byte(\n\t" + escaped + ")"), '"[REDACTED])"'),
+            (json.dumps("DB_PASS := " + escaped), '"DB_[REDACTED]"'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_prompt_recall_redacts_a_go_password_holding_an_escaped_quote(self):
+        self.recall(prompt='why does password := "abcdef\\"' + 'hunter2secret" get a 401')
+        query = self.searches()[0]["query"]
+        self.assertNotIn("hunter2secret", query)
+        self.assertIn("get a 401", query)
+
+    def test_capture_redacts_go_short_declarations_in_nested_json(self):
+        value = "hunter2" + "secretvalue"
+        basic = "dXNlcjpw" + "YXNzd29yZA=="
+        cases = [
+            ('password := "' + value + '"', value),
+            ('secret := []byte("' + value + '")', value),
+            ('DB_PASSWORD_PROD := []byte("' + value + '")', value),
+            ('password := "correct horse ' + 'battery"', "battery"),
+            ("password := `the quick brown fox`", "fox"),
+            ("secret := []byte(\n\t`the quick brown fox`)", "fox"),
+            ('authorization := "Basic ' + basic + '"', basic),
+            ('DB_PASS := "' + value + '"', value),
+            ('passphrase := "correct horse ' + 'battery"', "battery"),
+        ]
+        for line, secret in cases:
+            text = json.dumps({"msg": "log\n" + line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    content = self._captured(text)
+                    self.assertNotIn(secret, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_go_declaration_does_not_hide_the_secret_inside_its_value(self):
+        value = "hunter2" + "secretvalue"
+        for before, after in (
+            ('token := &oauth2.Token{AccessToken: "', '"}'),
+            ('token := login(password="', '")'),
+            ('secret := Config{Password: "', '"}'),
+            ('TOKEN_RO := fetch(DB_PASSWORD_PROD="', '")'),
+            ('secret := []byte(cfg{Password: "', '"})'),
+            ('token := `x password="', '"'),
+            # The text before the inner name reads as a quoted value of 'token'.
+            ('token := "see password="ab\\"', '"'),
+            ('GPG_PASSPHRASE := "see GPG_PASSPHRASE="ab\\"', '"'),
+            ('DB_PASS := "see DB_PASS="ab\\"', '"'),
+        ):
+            with self.subTest(line=before):
+                self.assertNotIn(value, self._captured(before + value + after))
+
+    def test_prompt_recall_go_declaration_pattern_is_bounded(self):
+        # Long gaps, repeated conversions, escape runs and backtick strings
+        # that never close. The hook payload stays under 128 KiB: JSON doubles
+        # every backslash.
+        bs = "\\"
+        prompts = [
+            ("token :=" + " " * 40) * 2300,
+            "token :=" + " " * 110000 + '"',
+            ("TOKEN_A" + " " * 40 + ":=" + " " * 40) * 1200,
+            ("authorization :=" + " " * 16) * 3500,
+            ("token := []byte(" + " " * 16) * 3400,
+            "token := " + "[]byte(" * 15000,
+            ("token :=" + (bs + "n") * 250) * 145,
+            ("token := []byte(" + bs * 31) * 1500,
+            ("token := `" + "a " * 120) * 440,
+            ("TOKEN_A:=`" + "a " * 120) * 440,
+            ("passphrase" + " " * 40 + ":=" + " " * 40) * 1100,
+            ("passphrase:=`" + "a " * 120) * 420,
+            ("DB_PASS" + " " * 40 + ":=" + " " * 40) * 1150,
+            ("DB_PASS:=`" + "a " * 120) * 440,
+            "PASS_" * 22000,
+            # Values with escapes. In the first three, one opener is followed
+            # by escapes and a newline, so the scan backtracks (see
+            # test_prompt_recall_escaped_quote_pattern_is_bounded).
+            'password:=\\"' + bs * 76 + "\n",
+            'password:="' + (bs + "u00e9") * 25 + "\n",
+            'password:=\\"' + (bs * 2 + "u00e9") * 25 + "\n",
+            'password:="' * 9000,
+            'passphrase:="' * 7500,
+            'PASS:="' * 13000,
+            'token := []byte(\\"' * 4500,
+            ('password:="' + '\\"' * 520 + "\n") * 54,
+            'password:="' + '\\"' * 27000,
+        ]
+        for n, prompt in enumerate(prompts):
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                self.assertLessEqual(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"walrus{n}")
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
     # Environment-style names that end in KEY, and passwords inside connection
     # URLs. Values are built by concatenation so the repo holds no complete
     # key literal.
@@ -1200,6 +1645,215 @@ class HookTest(LocalServerTest):
                 self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
                 self.assertTrue(self.searches(), "the hook never reached the search")
 
+    def test_curl_user_password_is_redacted(self):
+        # curl -u / --user user:password is a common way a password reaches a
+        # prompt, and no pattern matches it.
+        for flag in ("-u ", "--user ", "--user="):
+            with self.subTest(flag=flag):
+                line = f"curl {flag}admin:S3cretPassw0rd https://ci.example.test/api"
+                Recorder.posts.clear()
+                self.recall(prompt=line + " returns 401, why")
+                self.assertNotIn("S3cretPassw0rd", self.searches()[0]["query"])
+
+    def test_capture_redacts_user_flag_passwords(self):
+        # Exact output: only the password goes, so the flag, the user name and
+        # the rest of the command stay readable.
+        url = " https://x.test"
+        cases = [(f"curl {before}S3cretPassw0rd{after}{url}",
+                  f"curl {before}[REDACTED]{after}{url}")
+                 for before, after in (
+                     ("-u admin:", ""), ("--user admin:", ""), ("--user=admin:", ""),
+                     ("-uadmin:", ""), ("-u$USER:", ""), ("-u${USER}:", ""),
+                     ("-u:", ""), ("-sSu admin:", ""), ("-U proxy:", ""),
+                     ("--proxy-user proxy:", ""),
+                     ('-u "admin:', '"'), ("--user='admin:", "'"),
+                     ('-u "$USER":', ""), ('-u "admin":', ""), ("-u 'admin':", ""),
+                     ("-u $USER:", ""), ("-u :", ""),
+                 )]
+        cases += [
+            ('curl -u "admin:my pass S3cretPassw0rd" https://x.test',
+             'curl -u "admin:[REDACTED]" https://x.test'),
+            ('curl -u admin:"my S3cretPassw0rd" https://x.test',
+             "curl -u admin:[REDACTED] https://x.test"),
+            ('curl -u "admin":"S3cretPassw0rd" https://x.test',
+             'curl -u "admin":[REDACTED] https://x.test'),
+            ("curl -u 'admin':'S3cretPassw0rd' https://x.test",
+             "curl -u 'admin':[REDACTED] https://x.test"),
+            ("$CURL -u admin:S3cretPassw0rd x.test",
+             "$CURL -u admin:[REDACTED] x.test"),
+            ('["curl", "-u", "admin:S3cretPassw0rd", "https://x.test"]',
+             '["curl", "-u", "admin:[REDACTED]", "https://x.test"]'),
+            ("curl -u admin:a:b@c,d;S3cretPassw0rd https://x.test",
+             "curl -u admin:[REDACTED] https://x.test"),
+            ("curl -u 'admin:$ecretS3cretPassw0rd' https://x.test",
+             "curl -u 'admin:[REDACTED]' https://x.test"),
+            ("curl -u admin:S3cretPassw0rd password=hunter22x",
+             "curl -u admin:[REDACTED] [REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertIn(expected, self._captured(line))
+        # Glued quotes and JSON-escaped text, where the backslashes are literal.
+        for line in (
+            'curl -u"admin:S3cretPassw0rd" x',
+            r'curl -u \"admin\":\"S3cretPassw0rd\" x',
+            "curl -u'$USER:S3cretPassw0rd' x",
+            r'-u \"admin:S3cretPassw0rd z\"',
+            r'{"cmd": "curl -u \"$USER\":S3cretPassw0rd x"}',
+            r"a\ncurl -u admin:S3cretPassw0rd x",
+            r'{"cmd": "curl -u admin:\"my S3cretPassw0rd\" x"}',
+            r'curl -u admin:"my\"x S3cretPassw0rd" x',
+        ):
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn("S3cretPassw0rd", content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_covered_user_flag_shape(self):
+        # Every flag with every user name and quoting, plain and JSON-encoded.
+        # 80 lines share one capture: one capture each is too slow, and the
+        # digest is cut at 8000 characters. One placeholder per line shows that
+        # no line was cut off or swallowed by its neighbour.
+        flags = ("-u ", "-u", "-U ", "-sSu ", "--user ", "--user=", "--proxy-user ")
+        users = ("admin", "a.b+c@corp.test", "$USER", "${USER}", "CORP\\admin", "")
+        commands = []
+        for flag in flags:
+            for user in users:
+                values = [f"{user}:S3cretPassw0rd"]
+                for q in ("'", '"'):
+                    values += [
+                        f"{q}{user}{q}:S3cretPassw0rd",
+                        f"{user}:{q}my S3cretPassw0rd{q}",
+                        f"{q}{user}{q}:{q}my S3cretPassw0rd{q}",
+                        f"{q}{user}:my S3cretPassw0rd{q}",
+                    ]
+                for value in values:
+                    # Not covered: an empty quoted user name glued to the flag.
+                    if flag == "-u" and not user and value[0] in "'\"":
+                        continue
+                    commands.append(f"curl {flag}{value} x")
+        lines = []
+        for command in commands:
+            lines += [command, json.dumps({"cmd": command})]
+        for q in ("'", '"'):
+            for flag in ("-u", "-U", "--user", "--proxy-user"):
+                argv = f"[{q}curl{q}, {q}{flag}{q}, {q}admin:my S3cretPassw0rd{q}]"
+                lines += [argv, json.dumps(argv)]
+        for first in range(0, len(lines), 80):
+            chunk = lines[first:first + 80]
+            with self.subTest(first=chunk[0]):
+                content = self._captured("\n".join(chunk))
+                leaked = [s for s in content.splitlines() if "S3cretPassw0rd" in s]
+                self.assertEqual(leaked, [])
+                self.assertEqual(content.count("[REDACTED]"), len(chunk))
+
+    def test_capture_redacts_user_flag_passwords_in_nested_json(self):
+        # Each further JSON level adds backslashes before the argument's own
+        # quotes: 31 of them at the fourth.
+        argv = ["curl", "-u", "admin:S3cretPassw0rd"]
+        lines = (
+            'curl -u "admin:S3cretPassw0rd" x',
+            'curl -u "admin":"S3cretPassw0rd" x',
+            'curl -u"admin:S3cretPassw0rd" x',
+            'curl --user="admin:my pass S3cretPassw0rd" x',
+            'curl -u admin:"my S3cretPassw0rd" x',
+            json.dumps(argv),
+            json.dumps(argv, indent=2),
+        )
+        for line in lines:
+            text = json.dumps({"m": line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn("S3cretPassw0rd", content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_user_flag_references_in_nested_json_are_left_alone(self):
+        for line in (
+            'curl -u "$USER:$PASS" x',
+            'curl -u "$USER":"$PASS" x',
+            'docker run --user "1000:1000" img',
+            'curl -u "admin" https://x.test:8443',
+        ):
+            text = json.dumps({"m": line})
+            for depth in range(5):
+                with self.subTest(line=line, depth=depth):
+                    self.assertIn(text, self._captured("log: " + text))
+                text = json.dumps({"msg": text})
+
+    def test_user_flag_without_a_password_is_left_alone(self):
+        # No password: a bare or empty user, a uid:gid pair, a URL, a variable
+        # or placeholder, and text that only names the flag.
+        for line in (
+            "curl -u admin https://ci.example.test:8443/api",
+            "curl -u admin: https://x.test",
+            "curl -u: x",
+            "sudo -u postgres psql",
+            "git push -u origin HEAD:main",
+            "systemctl --user status: ok",
+            "curl -u '' https://x.test:8443/a",
+            'curl -u "admin":"" https://x.test',
+            "docker run -u 1000:1000 img",
+            "docker run -u1000:1000 img",
+            'docker run --user "1000:1000" img',
+            'docker run --user "$(id -u):$(id -g)" img',
+            'docker run -u "$(id -u)":"$(id -g)" img',
+            "docker run -u $(id -u):$(id -g) img",
+            "docker run -u$(id -u):$(id -g) img",
+            "curl -u $USER:$PASS https://x.test",
+            "curl -u$USER:$PASS x",
+            'curl -u "${USER}:${PASS}" https://x.test',
+            'curl -u "$USER":"$PASS" https://x.test',
+            'curl -u "$USER:$PASS" https://x.test',
+            "curl -u <user>:<password> https://x.test",
+            'sqlmap -u "http://site.test/?id=1"',
+            "ffuf -u https://site.test:8443/FUZZ",
+            "pip install --user git+https://github.com/x/y",
+            'the "-u" option: it sets the user',
+            "'-u' means: unbuffered output",
+            "-u: the user name",
+            "use -u/--user: name and password",
+            '{"--user": "admin", "x": "y"}',
+            '["curl","-u","admin","https://x.test:8443"]',
+            'p.add_argument("--user")  # note: required',
+            'p.add_argument("-u", "--user", help="login: name")',
+        ):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
+    def test_prompt_recall_user_flag_pattern_is_bounded(self):
+        # Prompts shaped to make the -u/--user pattern rescan: flags with no
+        # value, quotes that never close and runs as long as each cap. Sized by
+        # JSON length: quotes double in HOOK_INPUT, and past 128 KiB the hook
+        # cannot start at all. The synchronous recall hook has a 10 s timeout.
+        for unit in (
+            "-u ",
+            '-u "',
+            '"-u", ',
+            '-u aaaa:"',
+            "-u " + "a" * 250 + " ",
+            '-u a:"' + "b" * 4000,
+            '-u "' + "a" * 250 + '" ',
+            r"-u a:\"b ",
+            "-u$",
+            # Long backslash and escaped-line-break runs, as in nested JSON.
+            "-u " + "\\" * 32 + " ",
+            "-u " + "\\" * 31 + '"a ',
+            "-u " + "\\" * 31 + '"' + "a" * 200 + "\\" * 31 + '" ',
+            '"-u", ' + "\\n" * 16,
+            "-u a:" + "\\" * 31 + '"b ',
+        ):
+            prompt = unit * (110_000 // (len(json.dumps(unit)) - 2))
+            with self.subTest(unit=unit[:30]):
+                self.assertTrue(100_000 <= len(json.dumps(prompt)) <= 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
     # An upper-case keyword followed by a suffix before the separator.
     SUFFIXED_NAMES = [
         ("SECRET_KEY_BASE=" + "a1b2c3a1b2c3a1b2c3", "a1b2c3a1b2c3a1b2c3"),
@@ -1240,6 +1894,127 @@ class HookTest(LocalServerTest):
             with self.subTest(name=name):
                 lines = self._captured(name + "=valueabc123").strip().splitlines()
                 self.assertEqual(lines[-1], "- [REDACTED]")
+
+    def test_capture_redacts_passphrase_and_pass_names(self):
+        # A passphrase is a password, and DB_PASS / SMTP_PASS are common
+        # .env names for one.
+        cases = [
+            ("GPG_PASSPHRASE=" + "correcthorse" + "battery", "correcthorsebattery"),
+            ("passphrase: " + "correcthorse" + "battery", "correcthorsebattery"),
+            ("DB_PASS=" + "hunter2" + "secretvalue", "hunter2secretvalue"),
+            ('export SMTP_PASS="' + "hunter2" + 'secretvalue"', "hunter2secretvalue"),
+        ]
+        for line, value in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_pass_name_shape(self):
+        # Exact output: only the text from "pass" onwards goes, so DB_ stays.
+        cases = [
+            ("DB_PASS=valueabc123", "DB_[REDACTED]"),
+            ("DBPASS=valueabc123", "DB[REDACTED]"),
+            ('{"DB_PASS":"valueabc123"}', '{"DB_[REDACTED]}'),
+            ('{"DB_PASS":12345678}', '{"DB_[REDACTED]}'),
+            ("'DB_PASS' => 'valueabc123'", "'DB_[REDACTED]"),
+            ('DB_PASS = "my dog, ate; it"', "DB_[REDACTED]"),
+            ("DB_PASS=12345678", "DB_[REDACTED]"),
+            ("DB_PASS=valueabc123 --host db", "DB_[REDACTED] --host db"),
+            ("DB_PASS=abcdef;ghijkl", "DB_[REDACTED];ghijkl"),
+            ("PASS=valueabc123", "[REDACTED]"),
+            ('PASS = "valueabc123"', "[REDACTED]"),
+            ('PASS => "valueabc123"', "[REDACTED]"),
+            ("'PASS' => 'valueabc123'", "'[REDACTED]"),
+            ('{"PASS": "valueabc123"}', '{"[REDACTED]}'),
+            ("DB_PASS_PROD=valueabc123", "DB_[REDACTED]"),
+            ("SMTP_PASS2=valueabc123", "SMTP_[REDACTED]"),
+            ("PASS2=valueabc123", "[REDACTED]"),
+            ("PASS_PROD=valueabc123", "[REDACTED]"),
+            ("GPG_PASSPHRASE_PROD=valueabc123", "GPG_[REDACTED]"),
+            ("PASSPHRASE2=valueabc123", "[REDACTED]"),
+            ("DB_PASS_A_B_C_D_E_F=valueabc123", "DB_[REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_capture_redacts_a_passphrase_of_several_words(self):
+        cases = [
+            ('keyPassphrase: "correct horse battery staple"', "key[REDACTED]"),
+            ("ssh_key_pass_phrase=valueabc123", "ssh_key_[REDACTED]"),
+            ("pass-phrase: valueabc123", "[REDACTED]"),
+            ("passphrase => valueabc123", "[REDACTED]"),
+            ("Enter pass phrase: valueabc123", "Enter [REDACTED]"),
+            ("passphrase: correct horse battery staple", "[REDACTED]"),
+            ("passphrase: my dog ate it all", "[REDACTED]"),
+            ("passphrase: my dog's dinner", "[REDACTED]"),
+            ("GPG_PASSPHRASE_PROD=correct horse battery staple", "GPG_[REDACTED]"),
+            ("GPG_PASSPHRASE=valueabc123 ./scripts/release.sh --publish",
+             "GPG_[REDACTED]"),
+            ("passphrase: correct horse battery staple, user: bob",
+             "[REDACTED], user: bob"),
+            ('passphrase: see GPG_PASSPHRASE="correct horse battery staple"',
+             "[REDACTED]"),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+        content = self._captured("passphrase:\ncorrect horse battery staple")
+        for word in ("correct", "horse", "battery", "staple"):
+            self.assertNotIn(word, content)
+
+    def test_pass_name_value_minimum_length_is_six(self):
+        for line, expected in (
+            ("DB_PASS=abc123", "DB_[REDACTED]"),
+            ("DB_PASS=abc12", "DB_PASS=abc12"),
+            ("PASS=abc12", "PASS=abc12"),
+            ("passphrase=abc123", "[REDACTED]"),
+            ("passphrase=abc12", "passphrase=abc12"),
+        ):
+            with self.subTest(line=line):
+                lines = self._captured(line).strip().splitlines()
+                self.assertEqual(lines[-1], "- " + expected)
+
+    def test_prompt_recall_redacts_passphrase_and_pass_names(self):
+        value = "hunter2" + "secretvalue"
+        for name in ("DB_PASS", "GPG_PASSPHRASE"):
+            with self.subTest(name=name):
+                Recorder.posts.clear()
+                self.recall(prompt=f"why does {name}={value} fail")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_pass_name_does_not_hide_the_secret_after_it(self):
+        value = "hunter2" + "secretvalue"
+        for names in ("passphrase: password: ", "DB_PASS: token: ",
+                      "PASSPHRASE_X: DB_PASSWORD_PROD: "):
+            with self.subTest(names=names):
+                self.assertNotIn(value, self._captured(names + value))
+
+    def test_prompt_recall_pass_name_patterns_are_bounded(self):
+        # Repeated names, long whitespace after a separator, and phrases that
+        # never end. The hook payload stays under 128 KiB.
+        for n, unit in enumerate((
+            "DB_PASS_",
+            "PASSPHRASE_",
+            "PASS2_",
+            "DB_PASS" + " " * 40,
+            "PASS=" + " " * 40,
+            "passphrase:" + " " * 40,
+            "passphrase: a",
+            'passphrase: a"' + "b" * 255,
+        )):
+            prompt = unit * (110_000 // (len(json.dumps(unit)) - 2))
+            with self.subTest(unit=unit[:30]):
+                self.assertTrue(100_000 <= len(json.dumps(prompt)) <= 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"pass{n}")
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_prompt_recall_redacts_keyword_suffix_names(self):
         for line, value in self.SUFFIXED_NAMES[:3]:
@@ -1391,6 +2166,89 @@ class HookTest(LocalServerTest):
         self.recall(prompt="why does Authorization: Basic " + cred + " get a 401")
         self.assertNotIn(cred, self.searches()[0]["query"])
 
+    # Django REST Framework and GitHub's classic 40-hex tokens use the Token
+    # scheme. Built by concatenation so no complete token literal sits here.
+    TOKEN_SCHEME_VALUE = "9944b09199c6" + "2bcf9418ad84" + "6dd0e4bbdfc6ee4b"
+
+    def test_authorization_token_scheme_is_redacted(self):
+        for header in (f"Authorization: Token {self.TOKEN_SCHEME_VALUE}",
+                       f"-H 'Authorization: token {self.TOKEN_SCHEME_VALUE}'"):
+            with self.subTest(header=header[:22]):
+                content = self._captured(f"curl {header} https://api.example.test/x")
+                self.assertNotIn(self.TOKEN_SCHEME_VALUE, content)
+
+    def test_capture_redacts_authorization_token_in_every_header_form(self):
+        # Only the value goes, so each line comes back with the rest unchanged.
+        hexa = self.TOKEN_SCHEME_VALUE
+        cases = [(line, hexa) for line in (
+            "Authorization: Token " + hexa,
+            "-H 'Authorization: token " + hexa + "'",
+            '{"Authorization": "Token ' + hexa + '"}',
+            # JSON-escaped: a literal backslash before each quote.
+            '{\\"Authorization\\": \\"Token ' + hexa + '\\"}',
+            'conn.setRequestProperty("Authorization", "Token ' + hexa + '")',
+            "Proxy-Authorization: Token " + hexa,
+            'proxy_set_header Authorization "Token ' + hexa + '";',
+            "{'Authorization' => 'Token " + hexa + "'}",
+            "headers['Authorization'] = 'Token " + hexa + "'",
+            "HTTP_AUTHORIZATION=Token " + hexa,
+            "AUTHORIZATION: TOKEN " + hexa,
+        )]
+        # Shapes other than hex: mixed case with no digit, user:password, base64
+        # padding, and the shortest value that goes.
+        cases += [("Authorization: Token " + value, value) for value in (
+            "YnhveTpR" + "VkhzSXZvZUxz",
+            "admin:" + "hunterhunter",
+            "abcdefghijklmnop" + "==",
+            "abc" + "123",
+        )]
+        for line, value in cases:
+            with self.subTest(line=line[:40]):
+                self.assertIn(line.replace(value, "[REDACTED]"), self._captured(line))
+
+    def test_capture_redacts_a_long_authorization_token_whole(self):
+        token = "A1b2C3" * 100 + "tail9"
+        content = self._captured("Authorization: Token " + token)
+        self.assertNotIn("tail9", content)
+        self.assertIn("Authorization: Token [REDACTED]", content)
+
+    def test_prompt_recall_redacts_authorization_token_credentials(self):
+        Recorder.posts.clear()
+        self.recall(prompt="why does Authorization: Token "
+                    + self.TOKEN_SCHEME_VALUE + " get a 401")
+        self.assertIn("Authorization: Token [REDACTED] get a 401",
+                      self.searches()[0]["query"])
+
+    def test_authorization_token_does_not_hide_the_secret_after_it(self):
+        # A keyword assignment after the scheme, or as its value, still goes.
+        for line, value in (
+            ("Authorization: Token " + self.TOKEN_SCHEME_VALUE
+             + " password=" + "hunter2hunter2", "hunter2hunter2"),
+            ("Authorization: Token token=" + "ab:cdefghijkl", "cdefghijkl"),
+        ):
+            with self.subTest(line=line[:40]):
+                self.assertNotIn(value, self._captured(line))
+
+    def test_prompt_recall_auth_token_pattern_is_bounded(self):
+        # Prompts shaped to make the Authorization: Token pattern rescan: runs of
+        # separators, words that only the second lookahead branch accepts, words
+        # that neither branch accepts and one very long word. The synchronous
+        # recall hook has a 10 s timeout.
+        prompts = [
+            ("authorization: token" + " " * 40) * 1900,
+            ("Authorization: Token " + "A" * 255 + "a" * 256 + " ") * 220,
+            ("Authorization: Token " + "a" * 510 + ": ") * 220,
+            "Authorization: Token " + "a" * 115000,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
     def test_capture_redacts_bearer_tokens_with_base64_characters(self):
         # Opaque bearer tokens are often standard base64, with '+' and '/'.
         token = "abc/DEF+ghi/JKL" + "mnopqrstuv=="
@@ -1453,6 +2311,498 @@ class HookTest(LocalServerTest):
                 content = self._captured(line)
                 self.assertNotIn(fragment, content)
                 self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_xml_password_elements(self):
+        # Maven settings.xml, .NET and Tomcat configs hold the password as an
+        # element's text, with no ':' or '=' after the keyword.
+        cases = [
+            ("settings.xml: <password>" + "hunter2" + "secretvalue</password>",
+             "hunter2secretvalue"),
+            ("settings.xml: <server><id>x</id><password>" + "S3cret"
+             + "Passw0rd</password></server>",
+             "S3cretPassw0rd"),
+            ("config: <apiToken>" + "abcdefgh" + "ijklmnop1234</apiToken>",
+             "abcdefghijklmnop1234"),
+        ]
+        for line, value in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(value, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_xml_element_redaction_keeps_the_tags(self):
+        value = "S3cret" + "Passw0rd"
+        token = "abcdefgh" + "1234"
+        cases = [
+            ("<server><id>x</id><password>" + value + "</password></server>",
+             "<server><id>x</id><password>[REDACTED]</password></server>"),
+            ('<wsse:Password Type="x#PasswordText">' + value + "</wsse:Password>",
+             '<wsse:Password Type="x#PasswordText">[REDACTED]</wsse:Password>'),
+            ("<db.password>" + value + "</db.password>",
+             "<db.password>[REDACTED]</db.password>"),
+            ("<password><![CDATA[a<b&" + value + "]]></password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>\n    " + value + "\n  </password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>correct horse, " + "battery; staple</password>",
+             "<password>[REDACTED]</password>"),
+            ("<password>" + value + "<\\/password>",
+             "<password>[REDACTED]<\\/password>"),
+            ("<clientSecret>" + value + "</clientSecret><token>" + token
+             + "</token>",
+             "<clientSecret>[REDACTED]</clientSecret><token>[REDACTED]</token>"),
+        ]
+        for element, expected in cases:
+            with self.subTest(element=element):
+                self.assertIn("config: " + expected,
+                              self._captured("config: " + element))
+
+    def test_capture_redacts_every_keyword_as_an_xml_element(self):
+        # One element name or more for each alternative of the keyword list.
+        names = ["apiKey", "api_token", "accessToken", "auth-token", "token",
+                 "secretKey", "aws_secret_access_key", "privateKey",
+                 "accessKey", "accountKey", "clientSecret", "password",
+                 "passwd", "pwd"]
+        value = "S3cret" + "Passw0rd"
+        for name in names:
+            with self.subTest(name=name):
+                self.assertIn(
+                    f"config: <{name}>[REDACTED]</{name}>",
+                    self._captured(f"config: <{name}>{value}</{name}>"))
+
+    def test_capture_redacts_xml_elements_with_escaped_line_breaks(self):
+        # XML pasted inside a JSON string: the line break in the start tag, or
+        # around a CDATA section, is a typed-out \n, not a real one.
+        value = "S3cret" + "Passw0rd"
+        elements = {
+            "attribute on the next line":
+                '<password\n enc="x">' + value + "</password>",
+            "attribute after a tab":
+                '<password\tenc="x">' + value + "</password>",
+            "CDATA on its own line":
+                "<password>\n<![CDATA[" + value + "]]>\n</password>",
+            "line break before CDATA only":
+                "<password>\n<![CDATA[" + value + "]]></password>",
+            "line break after CDATA only":
+                "<password><![CDATA[" + value + "]]>\n</password>",
+        }
+        for name, element in elements.items():
+            with self.subTest(case=name, text="real line break"):
+                self.assertNotIn(value, self._captured("config: " + element))
+            text = json.dumps({"m": element})
+            for depth in range(5):
+                with self.subTest(case=name, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_capture_redacts_xml_elements_with_escaped_closing_tags(self):
+        value = "S3cret" + "Passw0rd"
+        elements = {
+            "line break in the closing tag":
+                json.dumps({"m": "<password>" + value + "</password\n>"}),
+            "escaped slash in the closing tag":
+                '{"m": "<password>' + value + '<\\/password>"}',
+        }
+        for name, text in elements.items():
+            for depth in range(5):
+                with self.subTest(case=name, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("[REDACTED]", content)
+                text = json.dumps({"msg": text})
+
+    def test_xml_element_redaction_keeps_escaped_tags(self):
+        value = "S3cret" + "Passw0rd"
+        cases = [
+            ('{"m": "<password\\n enc=\\"x\\">' + value + '</password>"}',
+             '{"m": "<password\\n enc=\\"x\\">[REDACTED]</password>"}'),
+        ]
+        for text, expected in cases:
+            self.assertIn("log: " + expected, self._captured("log: " + text))
+
+    def test_xml_names_before_an_escaped_line_break_stay(self):
+        for line in ("the <password\\n> goes inside <server>, before </server>",
+                     "form: <password\\n>abc12</password>"):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
+    def test_xml_element_minimum_length_is_six(self):
+        self.assertIn("config: <password>[REDACTED]</password>",
+                      self._captured("config: <password>abc123</password>"))
+        for line in ("config: <password>abc12</password>",
+                     "config: <password></password>"):
+            with self.subTest(line=line):
+                self.assertIn(line, self._captured(line))
+
+    def test_prompt_recall_redacts_xml_password_elements(self):
+        value = "S3cret" + "Passw0rd"
+        self.recall(prompt="why does <password>" + value
+                    + "</password> fail in settings.xml")
+        query = self.searches()[0]["query"]
+        self.assertNotIn(value, query)
+        self.assertIn("<password>[REDACTED]</password>", query)
+
+    def test_prompt_recall_xml_element_pattern_is_bounded(self):
+        # Unterminated CDATA sections and start tags, a long blank element and
+        # long hyphenated names full of keywords. The synchronous recall hook
+        # has a 10 s timeout.
+        prompts = [
+            "<password><![CDATA[" * 6000,
+            "<password " * 11000,
+            "<password>" + " " * 110000 + "x",
+            ("<" + "secret-" * 13) * 1290,
+            # The same with typed-out line breaks and runs of backslashes.
+            "<password\\n " * 8000,
+            ("<password>" + "\\n" * 64) * 500,
+            ("<password><![CDATA[aaaaaa]]>" + "\\n" * 20) * 1100,
+            ("<password>aaaaaa</password" + "\\n" * 64) * 450,
+            ("<password" + "\\" * 32) * 1400,
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt[:30], length=len(prompt)):
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
+    def test_yaml_block_values_are_redacted(self):
+        value = "correct horse " + "battery"
+        cases = [(name, marker) for name in ("password", "passphrase", "DB_PASSWORD_PROD")
+                 for marker in ("|", "|-", "|+", ">", ">-", ">+")]
+        # Control: the same value on the name's own line is already redacted.
+        texts = [f'the config is\npassword: "{value}"\nuser: bob']
+        texts += [f"the config is\n{name}: {marker}\n  {value}\nuser: bob"
+                  for name, marker in cases]
+        for i, text in enumerate(texts):
+            with self.subTest(hook="capture", text=text):
+                self.assertNotIn(value, self._captured(text))
+            with self.subTest(hook="recall", text=text):
+                Recorder.posts.clear()
+                self.recall(prompt=text + "\nwhy does the login fail",
+                            session=f"yaml{i}")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_redacts_every_yaml_block_shape(self):
+        # Exact output: only the first line of the block value is replaced.
+        value = "value" + "abc123"
+        cases = [
+            ("password: |\n  correct horse " + "battery\nuser: bob",
+             "password: |\n  [REDACTED]\nuser: bob"),
+            ('DB_PASS: |-\n  my "dog", ate; it}\nuser: bob',
+             "DB_PASS: |-\n  [REDACTED]\nuser: bob"),
+            # A typed backslash-n is part of a plain-text value.
+            ("password: |\n  C:\\new\\run stuff", "password: |\n  [REDACTED]"),
+            (f'"api_key": |\n  {value}', '"api_key": |\n  [REDACTED]'),
+            (f"GPG_PASSPHRASE: >\r\n    {value}\r\nuser: bob",
+             "GPG_PASSPHRASE: >\r\n    [REDACTED]\r\nuser: bob"),
+            (f"password: | # C:\\new\n  {value}\nuser: bob",
+             "password: | # C:\\new\n  [REDACTED]\nuser: bob"),
+            (f'password: | # the "db" one\n  {value}',
+             'password: | # the "db" one\n  [REDACTED]'),
+            ("password: |\n  abc123", "password: |\n  [REDACTED]"),
+            ("password: |\n  abc12", "password: |\n  abc12"),
+            ("password: |\n  first line\n  second line",
+             "password: |\n  [REDACTED]\n  second line"),
+        ]
+        for marker in ("|", ">", "|-", "|+", ">-", ">+", "|2-", "|-2",
+                       "| # the db one"):
+            cases.append((f"password: {marker}\n  {value}",
+                          f"password: {marker}\n  [REDACTED]"))
+        for blank in (1, 8):
+            gap = "\n" * (blank + 1)
+            cases.append((f"password: |{gap}  {value}",
+                          f"password: |{gap}  [REDACTED]"))
+        for name in ("token", "secret", "api_key", "private_key", "pwd",
+                     "AWS_SECRET_ACCESS_KEY", "SECRET_KEY_BASE", "GITHUB_TOKEN_RO",
+                     "PASSWORD2", "passphrase", "pass phrase", "PASS", "SMTP_PASS2"):
+            cases.append((f"{name}: |\n  {value}", f"{name}: |\n  [REDACTED]"))
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self._captured_turn(text), expected)
+
+    def test_capture_redacts_yaml_block_values_in_nested_json(self):
+        value = "value" + "abc123"
+        for brk in ("\n", "\r\n"):
+            text = {"msg": f"password: |{brk}  {value}{brk}user: bob"}
+            for depth in range(1, 6):
+                text = json.dumps(text)
+                with self.subTest(brk=brk, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("user: bob", content)
+        # A quote in the marker's comment, or in the value, does not end the match.
+        for line, secret in (
+            (f'password: | # the "db" one\n  {value}\nuser: bob', value),
+            ('DB_PASS: |\n  my "dog" ' + 'ate it\nuser: bob', 'my \\"dog\\" ate it'),
+            # Six characters, one of them a backslash: the minimum counts it once.
+            ('password: |\n  abc\\' + 'de\nuser: bob', 'abc\\\\de'),
+        ):
+            with self.subTest(line=line):
+                once = json.dumps({"msg": line})
+                self.assertEqual(self._captured_turn("log: " + once),
+                                 "log: " + once.replace(secret, "[REDACTED]"))
+
+    def test_capture_redacts_yaml_block_values_holding_backslashes_in_json(self):
+        # Six characters or more: each backslash counts once, also before a
+        # quote, and the line after a value that ends in one is kept.
+        bs = "\\"
+        values = [
+            "ab" + bs + '"cd',
+            "ab" + bs * 2 + '"cd',
+            "ab" + bs * 3 + "cd",
+            "ab" + bs * 2 + "cd",
+            "abcde" + bs,
+            "abcdef" + bs * 2 + '"ghi',
+        ]
+        for brk in ("\n", "\r\n"):
+            for value in values:
+                text = {"msg": f"password: |{brk}  {value}{brk}user: bob"}
+                end = brk
+                for depth in range(1, 7):
+                    text = json.dumps(text)
+                    end = json.dumps(end)[1:-1]
+                    with self.subTest(value=value, brk=brk, depth=depth):
+                        turn = self._captured_turn("log: " + text)
+                        self.assertNotIn("ab", turn)
+                        self.assertIn("[REDACTED]" + end + "user: bob", turn)
+
+    def test_yaml_block_values_from_other_json_encoders_are_redacted(self):
+        # json.dumps never writes \u0026, \u003e or \/, so these are literals:
+        # what Go, PHP and .NET encoders put around or inside the block.
+        def inner_raw(value):
+            # Inner JSON written raw, escaped again by the outer encoder, so its
+            # escapes have fewer backslashes than the line break.
+            return (r'{"log": "{\"body\": \"password: |\\n  ' + value
+                    + r'\\nuser: bob\"}"}')
+
+        value = "value" + "abc123"
+        cases = [
+            (inner_raw(r"p\u0026ssword" + "12345"), "ssword12345"),
+            (inner_raw(r"Tr0ub4dor\u003c" + "3xyz"), "3xyz"),
+            (inner_raw(r"caf\u00e9-l\u00e4" + "tte99"), "tte99"),
+            (inner_raw(r"ab\/" + value), value),
+            # The marker itself escaped.
+            (r'{"body": "password: \u003e-\n  ' + value + r'\nuser: bob"}', value),
+            (r'{"body": "password: \u003E\u002B\n  ' + value + r'\nuser: bob"}',
+             value),
+        ]
+        for i, (text, secret) in enumerate(cases):
+            with self.subTest(hook="capture", text=text):
+                content = self._captured("log: " + text)
+                self.assertNotIn(secret, content)
+                self.assertIn("user: bob", content)
+            with self.subTest(hook="recall", text=text):
+                Recorder.posts.clear()
+                self.recall(prompt="log: " + text, session=f"encoder{i}")
+                query = self.searches()[0]["query"]
+                self.assertNotIn(secret, query)
+                self.assertIn("user: bob", query)
+
+    def test_yaml_block_name_does_not_hide_the_secret_after_it(self):
+        # The outer value is itself a name and a marker: both values must go.
+        self.assertEqual(
+            self._captured_turn("password: |\n  token: |\n    realsecret" + "value"),
+            "password: |\n  [REDACTED]\n    [REDACTED]")
+
+    def test_prompt_recall_yaml_block_pattern_is_bounded(self):
+        # The synchronous recall hook has a 10 s timeout, and json.dumps(prompt)
+        # must stay under about 120 KB or the hook never reaches the search.
+        bs = "\\"
+        amp = bs + "u0026"
+        units = [
+            "password: |\n ",
+            "password: |" + " " * 60,
+            "password: |\n" + (" " * 200 + "\n") * 8,
+            "password: | #" + "a" * 250,
+            "password: | #" + (bs * 64 + "x") * 4,
+            "password: |" + bs + "n ",
+            "password: |" + bs * 31 + "n ",
+            "password: |" + (bs + "n" + " " * 200) * 9,
+            "password: |" + bs * 2 + "n  " + amp * 40,
+            "password: " + bs * 31 + "u003e" + bs * 32 + "u002b",
+            "password: |" + bs + "n  " + bs * 8 + '"',
+        ]
+        prompts = [u * (112_000 // (len(json.dumps(u)) - 2)) for u in units]
+        # One opener each, with no line end after it.
+        prompts += [
+            "password: | #" + bs * 56000,
+            "password: |" + bs * 2 + "n  " + amp * 16000,
+            "password: |" + bs + "n  " + bs * 56000,
+        ]
+        for i, prompt in enumerate(prompts):
+            with self.subTest(prompt=prompt[:40], length=len(prompt)):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"block{i}")
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
+    def test_capture_redacts_a_json_password_holding_an_escaped_quote(self):
+        # JSON escapes a '"' inside a string as '\"'. The value runs to the
+        # closing quote, not to the first escaped one.
+        cases = [
+            ('{"password": "ab\\"' + "cdefghijklmn" + '"}', "cdefghijklmn"),
+            ('{"token": "x\\"' + "yz0123456789" + '"}', "yz0123456789"),
+            ('{\\"password\\": \\"ab\\\\\\"' + "cdefghijklmn" + '\\"}', "cdefghijklmn"),
+        ]
+        for line, fragment in cases:
+            with self.subTest(line=line):
+                content = self._captured(line)
+                self.assertNotIn(fragment, content)
+                self.assertIn("[REDACTED]", content)
+
+    def test_capture_redacts_every_json_encoded_password(self):
+        # json.dumps writes the text, so the escapes are the ones a real
+        # encoder produces: once for a JSON file, twice for JSON in a string.
+        # Each value ends in its own marker, and no marker may be uploaded.
+        middles = ['"', "\\", '\\"', '"\\', '""', '" "', "\\\\", "', ", "\n", '\u00e9"']
+        for depth in (1, 2):
+            for keyword in ("password", "DB_PASSWORD_PROD"):
+                lines = []
+                for i, middle in enumerate(middles):
+                    for size in (0, 2, 5, 8):
+                        value = "abcdefgh"[:size] + middle + f"tail{i}{size}x" + middle
+                        line = json.dumps({keyword: value})
+                        lines.append(line if depth == 1 else json.dumps(line))
+                with self.subTest(depth=depth, keyword=keyword):
+                    content = self._captured("\n".join(lines))
+                    self.assertEqual(re.findall(r"tail\d+x", content), [])
+                    self.assertEqual(content.count("[REDACTED]"), len(lines))
+
+    def test_capture_redacts_a_256_character_password_of_escapes(self):
+        # Characters that JSON writes as long escapes, with spaces so that only
+        # the closing quote ends the value.
+        for char in ("\u00e9", "\u4e2d", "\U0001f600", "\n", '"', "\\"):
+            value = ((char + " ") * 128)[:252] + "tail"
+            once = json.dumps({"password": value})
+            for line in (once, json.dumps(once)):
+                with self.subTest(char=char, line=line[:30]):
+                    content = self._captured(line)
+                    self.assertNotIn("tail", content)
+                    self.assertEqual(content.count("[REDACTED]"), 1)
+
+    def test_capture_redacts_escaped_quotes_in_every_quoted_form(self):
+        cases = [
+            ("{'password': 'ab\\'" + "cdefghijklmn'}", "- {'[REDACTED]}"),
+            ('DB_PASSWORD_PROD="ab\\"' + 'cdefghijklmn"', "- DB_[REDACTED]"),
+            ("{'password' => 'ab\\'" + "cdefghijklmn'}", "- {'[REDACTED]}"),
+            # Over the cap: one run, up to the closing quote.
+            ('{"password": "ab\\"' + "cdef" * 160 + '"}', '- {"[REDACTED]"}'),
+            ('{\\"password\\": \\"abcdef\\\\\\"' + "cdef" * 160 + '\\"}',
+             '- {\\"[REDACTED]\\"}'),
+            # No closing quote, with few and with many characters before the
+            # escaped one.
+            ('{"password": "ab\\"' + "cdefghijklmn", '- {"[REDACTED]'),
+            ('{"password": "abcdef\\"' + "cdefghijklmn", '- {"[REDACTED]'),
+            ('{\\"password\\": \\"ab\\\\\\"' + "cdefghijklmn", '- {\\"[REDACTED]'),
+            ('{\\"password\\": \\"abcdef\\\\\\"' + "cdefghijklmn", '- {\\"[REDACTED]'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line[:40]):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_capture_keeps_the_fields_after_a_quoted_password(self):
+        cases = [
+            ('{"password": "' + 'hunter22x", "user": "bob"}', '- {"[REDACTED], "user": "bob"}'),
+            ('{"password": "' + 'abcdef\\\\", "user": "bob"}', '- {"[REDACTED], "user": "bob"}'),
+            ('"{\\"password\\": \\"' + 'hunter22x\\", \\"user\\": \\"bob\\"}"',
+             '- "{\\"[REDACTED], \\"user\\": \\"bob\\"}"'),
+            # A short value that ends in a backslash, in JSON-escaped text.
+            ('"{\\"password\\": \\"' + 'abcd\\\\\\\\\\", \\"user\\": \\"bob\\"}"',
+             '- "{\\"[REDACTED], \\"user\\": \\"bob\\"}"'),
+            ('{"password": "ab\\\\", "user": "bobby"}', '- {"password": "ab\\\\", "user": "bobby"}'),
+            ('{"password": "ab\\"cd", "user": "bobby"}', '- {"password": "ab\\"cd", "user": "bobby"}'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_escaped_quote_does_not_hide_the_assignment_after_it(self):
+        # A value that ends in a backslash, not an escape: the quote closes it.
+        for name in ("password", "DB_PASSWORD_PROD"):
+            with self.subTest(name=name):
+                content = self._captured(
+                    name + '="C:\\my dir\\" token="' + 'secretvalue1"')
+                self.assertNotIn("my dir", content)
+                self.assertNotIn("secretvalue1", content)
+
+    def test_prompt_recall_redacts_a_password_holding_an_escaped_quote(self):
+        self.recall(prompt='why does {"password": "ab\\"' + 'cdefghijklmn"} get a 401')
+        query = self.searches()[0]["query"]
+        self.assertNotIn("cdefghijklmn", query)
+        self.assertIn("get a 401", query)
+
+    def test_prompt_recall_escaped_quote_pattern_is_bounded(self):
+        # In the first four, one opener is followed by escapes and a newline, so
+        # there is no closing quote and the scan backtracks. If the pattern could
+        # read a run of escapes in two ways, each would take about 10 s, the
+        # hook's timeout. They are kept that short so that such a pattern fails this test
+        # and does not hang it.
+        prompts = {
+            "backslashes": 'password=\\"' + "\\" * 76 + "\n",
+            "unicode escapes": 'password="' + "\\u00e9" * 25 + "\n",
+            "unicode escapes, escaped quote": 'password=\\"' + "\\u00e9" * 25 + "\n",
+            "escaped unicode escapes": 'password=\\"' + "\\\\u00e9" * 25 + "\n",
+            "openers": 'password="' * 10000,
+            "escaped openers": 'password=\\"' * 8000,
+            "escaped quotes, no close": ('password="' + '\\"' * 520 + "\n") * 54,
+            "nested escapes, no close": ('password=\\"' + '\\\\\\"' * 520 + "\n") * 27,
+            "one long run": 'password="' + '\\"' * 27000,
+        }
+        for name, prompt in prompts.items():
+            with self.subTest(shape=name):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=name.replace(" ", "-"))
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
+    def test_capture_redacts_passphrase_and_pass_values_holding_an_escaped_quote(self):
+        value = '"ab\\"' + 'cdefghijklmn"'
+        cases = [
+            ('{"passphrase": ' + value + "}", '- {"[REDACTED]}'),
+            ("GPG_PASSPHRASE_PROD=" + value, "- GPG_[REDACTED]"),
+            ("DB_PASS=" + value, "- DB_[REDACTED]"),
+            ('{"PASS": ' + value + "}", '- {"[REDACTED]}'),
+            ('{\\"SMTP_PASS\\": \\"ab\\\\\\"' + 'cdefghijklmn\\"}', '- {\\"SMTP_[REDACTED]}'),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(self._captured(line).strip().splitlines()[-1], expected)
+
+    def test_capture_quoted_pass_value_does_not_hide_the_password_after_it(self):
+        # The first value ends in a backslash, so it reads as running into the
+        # second name. The second value must still be found from its own name.
+        for name in ("DB_PASS", "GPG_PASSPHRASE"):
+            with self.subTest(name=name):
+                content = self._captured(
+                    name + '="C:\\my dir\\" password="ab\\"' + 'cdefghijklmn"')
+                self.assertNotIn("cdefghijklmn", content)
+
+    def test_prompt_recall_escaped_quote_passphrase_patterns_are_bounded(self):
+        prompts = {
+            "passphrase backslashes": 'passphrase=\\"' + "\\" * 76 + "\n",
+            "pass backslashes": 'DB_PASS=\\"' + "\\" * 76 + "\n",
+            "passphrase openers": 'passphrase="' * 8000,
+            "pass openers": 'PASS="' * 16000,
+        }
+        for name, prompt in prompts.items():
+            with self.subTest(shape=name):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=name.replace(" ", "-"))
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
 
     def test_capture_redacts_a_json_escaped_private_key(self):
         # A service-account file pasted whole: newlines are a literal backslash-n.
@@ -2408,6 +3758,52 @@ class HookTest(LocalServerTest):
         self.assertEqual(r.stdout, "")
         self.assertEqual(Recorder.posts, [])
 
+    # Capture without a working lock: native Windows Python has no fcntl, and some
+    # filesystems refuse flock. fcntl is compiled into many Pythons, so an fcntl.py
+    # on PYTHONPATH would be ignored; a sitecustomize.py runs before capture.py.
+    NO_FCNTL = 'import sys\nsys.modules["fcntl"] = None\n'
+    FLOCK_FAILS = ("import errno\nimport fcntl\n\n\n"
+                   "def flock(fd, operation):\n"
+                   "    raise OSError(errno.ENOLCK, 'no locks available')\n\n\n"
+                   "fcntl.flock = flock\n")
+
+    def python_startup(self, code):
+        d = tempfile.mkdtemp(dir=self.home)
+        (pathlib.Path(d) / "sitecustomize.py").write_text(code)
+        return d
+
+    def assert_unlocked_capture_stores_turns_once(self, startup):
+        marker = pathlib.Path(self.home) / ".kemory" / ".captured" / "s"
+        marker.parent.mkdir(parents=True)
+        # Held throughout: a run that did take the lock would give up without posting.
+        with open(marker, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            t = self.transcript("one", "two", "three")
+            self.stop(t, PYTHONPATH=startup)
+            self.assertEqual(len(Recorder.posts), 1, "capture must post without the lock")
+            content = Recorder.posts[0][1]["content"]
+            self.assertEqual(json.loads(marker.read_text()), {
+                "digest": hashlib.sha256(content.encode()).hexdigest(),
+                "captured_turns": 3})
+            self.stop(t, PYTHONPATH=startup)
+            self.assertEqual(len(Recorder.posts), 1, "the marker must stop a second post")
+
+    def test_capture_without_fcntl_stores_turns_once(self):
+        self.assert_unlocked_capture_stores_turns_once(self.python_startup(self.NO_FCNTL))
+
+    def test_capture_when_flock_fails_stores_turns_once(self):
+        self.assert_unlocked_capture_stores_turns_once(self.python_startup(self.FLOCK_FAILS))
+
+    def test_capture_without_fcntl_creates_the_marker_only_when_it_posts(self):
+        startup = self.python_startup(self.NO_FCNTL)
+        marker = pathlib.Path(self.home) / ".kemory" / ".captured" / "s"
+        self.stop(self.transcript("one"), PYTHONPATH=startup)
+        self.assertEqual(Recorder.posts, [])
+        self.assertFalse(marker.exists())
+        self.stop(self.transcript("one", "two", "three"), PYTHONPATH=startup)
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertEqual(json.loads(marker.read_text())["captured_turns"], 3)
+
     # --- superseded API hosts ---------------------------------------------
     # A cached credential keeps the host it was written with, so a host that
     # stops serving the API survives on an existing install indefinitely. These
@@ -2636,6 +4032,44 @@ class HookTest(LocalServerTest):
         self.assertIn("could not ask the Kemory server", r.stdout)
         self.assertNotIn("never seen", r.stdout)
 
+    def assert_connection_unknown(self, payload):
+        Recorder.agents_payload = payload
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("could not ask the Kemory server", r.stdout)
+        self.assertNotIn("memory tools connect from", r.stdout)
+        self.assertNotIn("never seen", r.stdout)
+
+    def test_status_does_not_read_rows_from_a_non_list_reply(self):
+        self.assert_connection_unknown({"agents": [self.agent()]})
+
+    def test_status_cannot_say_when_the_agents_reply_is_not_json(self):
+        self.assert_connection_unknown(b"<html>Bad gateway</html>")
+
+    def test_status_skips_agent_rows_that_are_not_objects(self):
+        Recorder.agents_payload = [None, "claude-code", self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_says_never_seen_when_no_last_active_at_parses(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at=value)
+                                   for value in ("yesterday", "", None)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("never seen the memory tools connect", r.stdout)
+
+    def test_status_reads_past_an_unparseable_last_active_at(self):
+        Recorder.agents_payload = [dict(self.agent(), last_active_at="yesterday"),
+                                   self.agent(days_ago=12)]
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
+    def test_status_reads_a_timestamp_without_a_timezone_as_utc(self):
+        row = self.agent(days_ago=12)
+        row["last_active_at"] = row["last_active_at"].rstrip("Z")
+        Recorder.agents_payload = [row]
+        # 14 hours behind UTC: read as local time, the row would be 11 days old.
+        r = self.run_script("status.sh", {}, KEMORY_TOKEN="t", TZ="XXX+14")
+        self.assertIn("last connected from this host 12 days ago", r.stdout)
+
     def test_status_skips_the_check_for_an_api_key(self):
         # An API key authenticates as its own agent; there is no claude-code
         # row to expect, so the check would only ever be a false alarm.
@@ -2771,11 +4205,63 @@ class CredentialTest(LocalServerTest):
         self.assertEqual(json.loads(creds.read_text())["access_token"],
                          "fresh-token")
 
+    def test_failed_write_back_keeps_the_fresh_token_and_removes_the_temp_file(self):
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": "rotated-refresh",
+                                  "expires_in": 3600}
+        # "already gone": the temp file vanishes before the replace fails, so
+        # the cleanup unlink fails too.
+        for name, lose_temp in (("temp file present", ""),
+                                ("temp file already gone", "    os.unlink(src)\n")):
+            with self.subTest(name):
+                creds = self.write_creds()
+                before = creds.read_text()
+                # Python imports sitecustomize at startup, which makes
+                # os.replace fail inside the child. It records what the temp
+                # file held at that moment.
+                inject = pathlib.Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, inject, ignore_errors=True)
+                seen = inject / "seen"
+                (inject / "sitecustomize.py").write_text(
+                    "import os\n"
+                    "def fail(src, dst, **kw):\n"
+                    "    with open(src) as fh, "
+                    f"open({str(seen)!r}, 'w') as out:\n"
+                    "        out.write(fh.read())\n"
+                    f"{lose_temp}"
+                    "    raise OSError('injected')\n"
+                    "os.replace = fail\n")
+                out = self.resolve(PYTHONPATH=str(inject)).stdout
+                self.assertIn('"rotated-refresh"', seen.read_text(),
+                              "the failed write held the new refresh token")
+                self.assertIn("Bearer fresh-token", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(
+                    list(creds.parent.glob(".credentials-*.tmp")), [])
+                self.assertEqual(creds.read_text(), before)
+
     def test_token_with_more_than_a_minute_left_is_not_refreshed(self):
         self.write_creds(expires_at=time.time() + 120, access_token="still-good")
         out = self.resolve().stdout
         self.assertIn("Bearer still-good", out)
         self.assertEqual(Recorder.posts, [])
+
+    def test_file_without_an_access_token_is_neither_refreshed_nor_expired(self):
+        # An API key does not expire with expires_at. The second file keeps the
+        # refresh fields, so that a refresh attempt would reach the server.
+        creds = self.write_creds()
+        key_only = {"kemory_url": f"http://127.0.0.1:{self.port}",
+                    "api_key": "file-key", "expires_at": 1.0}
+        refreshable = json.loads(creds.read_text())
+        del refreshable["access_token"]
+        refreshable["api_key"] = "file-key"
+        for name, data in (("key only", key_only), ("refresh fields", refreshable)):
+            with self.subTest(name):
+                creds.write_text(json.dumps(data))
+                out = self.resolve().stdout
+                self.assertIn("X-API-Key: file-key", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(Recorder.posts, [])
 
     def test_prompt_recall_sends_the_selected_organisation(self):
         self.write_creds(expires_at=time.time() + 3600, active_org_id="org-b")
@@ -2876,6 +4362,27 @@ class CredentialTest(LocalServerTest):
         self.assertEqual([p.name for p in creds.parent.iterdir()],
                          ["credentials-prod"], "no .tmp file left behind")
 
+    @unittest.skipIf(os.geteuid() == 0, "root can write to any directory")
+    def test_unwritable_credential_directory_still_returns_the_token(self):
+        # No temp file can be created beside the credential here, so the save
+        # fails before it starts.
+        fresh = {"access_token": "file-token", "expires_at": time.time() + 3600}
+        for name, over, tail, token in (
+                ("refresh", {}, "", "fresh-token"),
+                ("repair of a damaged file", fresh, "}}", "file-token")):
+            with self.subTest(name):
+                creds = self.write_creds(**over)
+                creds.write_text(creds.read_text() + tail)
+                before = creds.read_text()
+                creds.parent.chmod(0o500)
+                try:
+                    out = self.resolve().stdout
+                finally:
+                    creds.parent.chmod(0o700)
+                self.assertIn(f"Bearer {token}", out)
+                self.assertIn("expired=0", out)
+                self.assertEqual(creds.read_text(), before)
+
     def test_refresh_reply_without_access_token_reports_expired(self):
         creds = self.write_creds()
         before = creds.read_text()
@@ -2897,6 +4404,87 @@ class CredentialTest(LocalServerTest):
         saved = json.loads(creds.read_text())
         self.assertEqual(saved["refresh_token"], "rotated-refresh")
         self.assertEqual(saved["access_token"], "fresh-token")
+
+    def test_refresh_reply_that_is_not_an_object_reports_expired(self):
+        self.write_creds()
+        Recorder.token_payload = ["not", "an", "object"]
+        out = self.resolve().stdout
+        self.assertEqual(len(Recorder.posts), 1, "the refresh must have run")
+        self.assertIn("Bearer stale-token", out,
+                      "the credential is present; it must not read as signed out")
+        self.assertIn("expired=1", out)
+
+    def test_non_numeric_expires_in_keeps_the_rotated_refresh_token(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": "rotated-refresh",
+                                  "expires_in": "3600s"}
+        out = self.resolve().stdout
+        self.assertIn("Bearer fresh-token", out)
+        self.assertEqual(json.loads(creds.read_text())["refresh_token"],
+                         "rotated-refresh",
+                         "the old refresh token is revoked by the exchange")
+
+    def test_unusable_expires_in_saves_the_tokens_and_keeps_the_old_expiry(self):
+        for value in ("3600s", [3600], {"s": 1}, 10**400, float("inf"),
+                      float("nan"), "Infinity"):
+            with self.subTest(expires_in=str(value)[:20]):
+                creds = self.write_creds()
+                Recorder.token_payload = {"access_token": "fresh-token",
+                                          "refresh_token": "rotated-refresh",
+                                          "expires_in": value}
+                out = self.resolve().stdout
+                self.assertIn("Bearer fresh-token", out)
+                self.assertIn("expired=0", out)
+                text = creds.read_text()
+                self.assertNotIn("Infinity", text)
+                self.assertNotIn("NaN", text)
+                saved = json.loads(text)
+                self.assertEqual(saved["access_token"], "fresh-token")
+                self.assertEqual(saved["refresh_token"], "rotated-refresh")
+                self.assertEqual(saved["expires_at"], 1.0)
+
+    def test_unusable_refresh_reply_keeps_the_old_credential(self):
+        for reply in ([], "text", 7, None, True, {"access_token": 7},
+                      {"access_token": ["x"]}, {"access_token": {"a": 1}},
+                      # Text that cannot go into an HTTP header.
+                      {"access_token": "a\ud800"}, {"access_token": "caf\u00e9"},
+                      {"access_token": "a\r\nX-Other: 1"}):
+            with self.subTest(reply=reply):
+                creds = self.write_creds()
+                before = creds.read_bytes()
+                Recorder.token_payload = reply
+                out = self.resolve().stdout
+                self.assertIn("Bearer stale-token", out)
+                self.assertIn("expired=1", out)
+                self.assertEqual(creds.read_bytes(), before)
+
+    def test_non_string_refresh_token_in_the_reply_is_ignored(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "refresh_token": ["x"]}
+        out = self.resolve().stdout
+        self.assertIn("Bearer fresh-token", out)
+        self.assertEqual(json.loads(creds.read_text())["refresh_token"],
+                         "refresh-me")
+
+    def test_unusable_issuer_reports_expired(self):
+        for issuer in ("idp.example.test/realms/s9n", 7):
+            with self.subTest(issuer=issuer):
+                self.write_creds(issuer=issuer)
+                out = self.resolve().stdout
+                self.assertIn("Bearer stale-token", out)
+                self.assertIn("expired=1", out)
+
+    def test_numeric_string_expires_in_is_used(self):
+        creds = self.write_creds()
+        Recorder.token_payload = {"access_token": "fresh-token",
+                                  "expires_in": "3600"}
+        before = time.time()
+        self.assertIn("expired=0", self.resolve().stdout)
+        saved = json.loads(creds.read_text())
+        self.assertGreaterEqual(saved["expires_at"], before + 3500)
+        self.assertLessEqual(saved["expires_at"], time.time() + 3600)
 
     def test_refresh_saves_a_future_expires_at(self):
         # An unsaved expiry leaves the old past time on disk, so every later
@@ -3147,13 +4735,13 @@ class McpEntryTest(LocalServerTest):
                               text=True, capture_output=True,
                               env=self.env(with_cli, **extra))
 
-    def write_creds(self):
+    def write_creds(self, expires_at=None, issuer="https://issuer.invalid/realms/x"):
         d = pathlib.Path(self.home) / ".kemory"
         d.mkdir(parents=True, exist_ok=True)
         (d / "credentials-prod").write_text(json.dumps({
             "access_token": "tok", "refresh_token": "ref",
-            "expires_at": time.time() + 3600, "client_id": "kemory-cli",
-            "issuer": "https://issuer.invalid/realms/x",
+            "expires_at": expires_at or time.time() + 3600, "client_id": "kemory-cli",
+            "issuer": issuer,
             "kemory_url": f"http://127.0.0.1:{self.port}"}))
 
     REQ = '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
@@ -3229,6 +4817,35 @@ class McpEntryTest(LocalServerTest):
         r = self.run_mcp([self.REQ], CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout, "")
+
+    def write_expired_creds(self):
+        # Nothing listens on port 1, so the refresh fails.
+        self.write_creds(expires_at=time.time() - 3600, issuer="http://127.0.0.1:1")
+
+    def test_claude_code_with_an_unrefreshable_token_exits_and_says_so(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=str(ROOT / "plugin"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertEqual(r.stdout, "", "neither bridge may start")
+        self.assertEqual(McpRecorder.requests, [])
+
+    def test_grok_with_an_unrefreshable_token_starts_the_bridge_signed_out(self):
+        self.write_expired_creds()
+        self.stub_cli()
+        r = self.run_mcp([self.REQ], with_cli=True,
+                         CLAUDE_PLUGIN_ROOT=self.grok_root())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not be refreshed", r.stderr)
+        self.assertNotIn("CLI-BRIDGE-RAN", r.stdout,
+                         "signed out, only the bundled bridge may serve")
+        reply = json.loads(r.stdout.strip())
+        self.assertEqual(reply["result"]["tools"], [{"name": "kemory_recall"}])
+        headers, _, _ = McpRecorder.requests[-1]
+        self.assertIsNone(headers.get("Authorization"),
+                          "the expired token must not be sent")
 
     def test_environment_credential_serves_through_the_bridge(self):
         r = self.run_mcp([self.REQ], with_cli=True, KEMORY_API_KEY="env-key")
@@ -4395,6 +6012,26 @@ class DuplicateServerTest(LocalServerTest):
                                       "args": ["--env", "prod", "mcp", "serve"]}})
         self.assertServed(self.launch())
 
+    def launch_with_env_equals_entry(self):
+        """A `--env=staging` CLI entry, with `kemory` on PATH so it is resolved."""
+        self.write_config({"kemory": {"command": "kemory",
+                                      "args": ["--env=staging", "mcp", "serve"]}})
+        path = f"{self.fake_kemory_dir()}:{self.env()['PATH']}"
+        return self.launch(PATH=path)
+
+    def test_yields_to_a_cli_entry_pinned_with_env_equals(self):
+        self.write_cli_credentials("https://api.kemory.s9n.ai", env="prod")
+        self.write_cli_credentials(self.mine, env="staging")
+        self.assertStoodDown(self.launch_with_env_equals_entry(), "kemory")
+
+    def test_does_not_yield_to_an_env_equals_entry_on_another_host(self):
+        self.write_cli_credentials(self.mine, env="prod")
+        self.write_cli_credentials("https://api.kemory.staging.s9n.ai", env="staging")
+        self.assertServed(self.launch_with_env_equals_entry())
+
+    def test_does_not_yield_when_a_resolvable_cli_entry_has_no_credentials_file(self):
+        self.assertServed(self.launch_with_env_equals_entry())
+
     def test_does_not_yield_to_a_cli_entry_whose_command_is_not_on_path(self):
         # What `kemory mcp install` writes is the bare name. A desktop app's
         # PATH lacks a Homebrew prefix such as ~/homebrew/bin, so the host
@@ -4682,6 +6319,16 @@ class MuseTranscriptTest(LocalServerTest):
         content = Recorder.posts[0][1]["content"]
         self.assertIn("add retries to the uploader", content)
         self.assertNotIn("STALE-DAY-PROMPT", content, "the newest match wins")
+
+    def test_capture_finds_session_log_under_xdg_data_home_holding_brackets(self):
+        data = pathlib.Path(self.home) / "data[x]"
+        d = data / "muse/sessions/2026/10/20/muse-1"
+        d.mkdir(parents=True)
+        (d / "session.jsonl").write_text(self.LOG.read_text())
+        r = self.run_hook("capture.sh", self.stop(), XDG_DATA_HOME=str(data))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(Recorder.posts), 1)
+        self.assertIn("add retries to the uploader", Recorder.posts[0][1]["content"])
 
     def test_capture_skips_caveat_prompts_in_a_muse_log(self):
         def started(prompt):
@@ -6182,6 +7829,76 @@ class MinimumPythonTest(unittest.TestCase):
         for rel in ("README.md", "plugin/README.md"):
             with self.subTest(file=rel):
                 self.assertRegex(self.read(rel), r"`python3` \(3\.9 or newer")
+
+
+class GlobCharactersInPathTest(LocalServerTest):
+    """A home or cache path holding `[x]` is a literal path, not a pattern."""
+
+    SLUG = "mcp-logs-plugin-kemory-kemory"
+
+    def env(self, home, **extra):
+        e = clean_env(drop_entrypoint=True)
+        e.pop("XDG_CACHE_HOME", None)
+        e.update({"HOME": str(home), "CLAUDE_PROJECT_DIR": str(home),
+                  "KEMORY_URL": "http://127.0.0.1:1", "KEMORY_API_KEY": "k",
+                  "KEMORY_AUTO_CAPTURE": "1"})
+        e.update(extra)
+        return e
+
+    def make_log_dir(self, cache):
+        log = cache / "claude-cli-nodejs" / "-some-project" / self.SLUG
+        log.mkdir(parents=True)
+        return log
+
+    def status(self, home, **extra):
+        skipped = home / ".claude" / "mcp-needs-auth-cache.json"
+        skipped.parent.mkdir(parents=True, exist_ok=True)
+        skipped.write_text(json.dumps({"plugin:kemory:kemory": {
+            "timestamp": int((time.time() - 120) * 1000), "id": "x"}}))
+        return run_with_timeout([str(SCRIPTS / "status.sh")], input="{}",
+                                text=True, capture_output=True,
+                                env=self.env(home, **extra)).stdout
+
+    def session_start_message(self, home):
+        d = home / ".claude/plugins/marketplaces/kemory/.claude-plugin"
+        d.mkdir(parents=True)
+        (d / "marketplace.json").write_text(json.dumps(
+            {"plugins": [{"name": "kemory", "version": "99.0.0"}]}))
+        r = run_with_timeout([str(SCRIPTS / "session-start.sh")], input="{}",
+                             text=True, capture_output=True, env=self.env(home))
+        return json.loads(r.stdout or "{}").get("systemMessage", "")
+
+    # The plain-path controls prove that only the brackets make a difference.
+
+    def test_status_finds_the_log_dir_under_a_plain_cache_path(self):
+        cache = pathlib.Path(self.home) / "cache-x"
+        log = self.make_log_dir(cache)
+        out = self.status(pathlib.Path(self.home), XDG_CACHE_HOME=str(cache))
+        self.assertIn(str(log), out)
+
+    def test_status_finds_the_log_dir_under_a_bracketed_cache_path(self):
+        cache = pathlib.Path(self.home) / "cache[x]"
+        log = self.make_log_dir(cache)
+        out = self.status(pathlib.Path(self.home), XDG_CACHE_HOME=str(cache))
+        self.assertIn("SKIPPING", out)
+        self.assertIn(str(log), out)
+
+    def test_stale_version_notice_under_a_plain_home(self):
+        home = pathlib.Path(self.home) / "home-x"
+        self.assertIn("99.0.0 available", self.session_start_message(home))
+
+    def test_stale_version_notice_under_a_bracketed_home(self):
+        home = pathlib.Path(self.home) / "home[x]"
+        self.assertIn("99.0.0 available", self.session_start_message(home))
+
+    def test_status_ignores_a_log_dir_that_only_matches_the_cache_path_as_a_pattern(self):
+        home = pathlib.Path(self.home)
+        log = self.make_log_dir(home / "cache*x")
+        other = self.make_log_dir(home / "cache-other-x")
+        os.utime(log, (1_000_000_000, 1_000_000_000))
+        out = self.status(home, XDG_CACHE_HOME=str(home / "cache*x"))
+        self.assertIn(str(log), out)
+        self.assertNotIn(str(other), out)
 
 
 if __name__ == "__main__":

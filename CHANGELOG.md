@@ -3,6 +3,29 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.18.2] — 2026-12-28
+
+### Fixed
+- **An unexpected token-refresh reply no longer makes the plugin look signed out or lose the new refresh token.** A reply with no usable access token now reports the sign-in as expired, and one with an unreadable lifetime still saves the new tokens.
+- **A credential folder that cannot be written to no longer makes the plugin look signed out.** The refreshed sign-in could not be saved, and the hooks then found no credential at all. They now use the refreshed token for that run.
+
+## [0.18.1] — 2026-12-28
+
+### Fixed
+- **Cache and home paths holding `[`, `*` or `?` are read as written.** `/kemory:status` now names the MCP log folder of a skipped server under such a cache path, and the update notice appears at session start under such a home path.
+- **Values assigned with Go's `:=`, such as `password := "..."`, are now redacted.** They were sent in clear in the session digest and the recall search, so change any credential you pasted that way before this release. SECURITY.md lists the shapes that can still be sent.
+- **A quoted password, passphrase or token that contains an escaped quote is redacted in full.**
+  The part after the quote (`{"password": "ab\"cdef..."}`), and sometimes the whole
+  value, was sent with session captures and prompt-recall searches. If you pasted such
+  a value into a prompt before this release, change that password or token. The Cursor
+  plugin is not covered: it captures through the Kemory CLI, which has its own redaction.
+- **Passwords, API keys, tokens and PuTTY keys in nested JSON are now redacted.** A log line whose JSON body holds more JSON was sent in clear, in both the session digest and the recall search. So were some secrets with less nesting: `sk-` keys and `Authorization: Basic` credentials after an escaped line break, values on the line after their name and cut-off PEM keys. If you pasted a credential in any of these forms, change it.
+- **Passphrases and `PASS` variables such as `DB_PASS=` and `SMTP_PASS=` are now redacted.** Their values were sent in clear in session digests and recall searches, so change any such value you pasted before this release. The Cursor plugin is not covered: it captures through the Kemory CLI, which has its own redaction.
+- **The value in an `Authorization: Token` header is now redacted, as used by Django REST Framework and GitHub's classic tokens.** It was sent in clear in session digests and recall searches, so rotate any such token you pasted before this release. The Cursor plugin redacts through the Kemory CLI, which this release does not change.
+- **Passwords in `-u user:password` arguments are now redacted.** The password after `-u`, `-U`, `--user` or `--proxy-user` is replaced before the recall query or the session digest is sent. Text after a colon in other commands' `-u` values, such as `docker exec -u node:node`, is replaced too.
+- **Secrets held in XML elements such as `<password>...</password>` are now redacted.** Before this release, a password or token pasted this way (as in a Maven `settings.xml`) was sent to your Kemory instance in clear in session digests and recall searches: rotate any such secret you pasted.
+- **Passwords in XML elements are now redacted when the XML was pasted inside a JSON string.** Before this release, a typed-out `\n` or `\t` in the tags or around a CDATA section, or a closing tag written `<\/password>` in nested JSON, let the password reach your Kemory instance in clear in session digests and recall searches: change any password you pasted this way.
+
 ## [0.18.0] — 2026-11-30
 
 ### Added

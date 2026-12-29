@@ -25,7 +25,8 @@ def instruction_only():
 def payload_cwd():
     import json
     import sys
-    print((json.load(sys.stdin).get("cwd") or ""))
+    payload = json.load(sys.stdin)
+    print((payload.get("cwd") or "") if isinstance(payload, dict) else "")
 
 
 def stale_version():
@@ -53,8 +54,9 @@ def stale_version():
     # Whichever marketplace carries this plugin; a user may have added it under
     # any name, so match on the plugin rather than the directory.
     best = None
-    for path in glob.glob(os.path.expanduser(
-            "~/.claude/plugins/marketplaces/*/.claude-plugin/marketplace.json")):
+    home = glob.escape(os.path.expanduser("~"))
+    for path in glob.glob(os.path.join(
+            home, ".claude", "plugins", "marketplaces", "*", ".claude-plugin", "marketplace.json")):
         try:
             entries = json.load(open(path)).get("plugins") or []
         except Exception:

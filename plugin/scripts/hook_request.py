@@ -37,6 +37,8 @@ def request_setup():
         hook = json.loads(os.environ["HOOK_INPUT"])
     except Exception:
         die()
+    if not isinstance(hook, dict):
+        die()
     if not url or not auth_value:
         die()
     if not url.startswith(("http://", "https://")):
