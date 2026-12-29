@@ -1066,6 +1066,17 @@ class HookTest(LocalServerTest):
         "use `token :=`, then `x` here",
         "use `token:=` and then `x` here",
         "**`token :=`** then `x` here",
+        # A YAML block marker after a name, with no secret on an indented line,
+        # and '|' as a pipe or a table border.
+        "token: |",
+        "token: |\nno indent here",
+        "the token: | is a pipe\n  indented text",
+        "password: |\n\nnot indented",
+        "| name | token: |\n| foo | bar baz |",
+        "description: |\n  long text here",
+        "token_count: |\n  long text here",
+        "COMPASS: |\n  northwest",
+        "echo $TOKEN |\n  grep foobar",
     ]
 
     def _captured(self, line):
@@ -1078,6 +1089,10 @@ class HookTest(LocalServerTest):
                         KEMORY_API_KEY="k", KEMORY_AUTO_CAPTURE="1")
         self.assertTrue(Recorder.posts, f"no upload for: {line!r}")
         return Recorder.posts[0][1]["content"]
+
+    def _captured_turn(self, line):
+        # The digest without its header: the one turn as it was uploaded.
+        return self._captured(line).split("cwd: unknown\n\n- ", 1)[1]
 
     def test_secrets_are_redacted(self):
         for s in self.SECRETS:
@@ -2445,6 +2460,180 @@ class HookTest(LocalServerTest):
                 Recorder.posts.clear()
                 start = time.monotonic()
                 self.recall(prompt=prompt)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
+                self.assertTrue(self.searches(), "the hook never reached the search")
+
+    def test_yaml_block_values_are_redacted(self):
+        value = "correct horse " + "battery"
+        cases = [(name, marker) for name in ("password", "passphrase", "DB_PASSWORD_PROD")
+                 for marker in ("|", "|-", "|+", ">", ">-", ">+")]
+        # Control: the same value on the name's own line is already redacted.
+        texts = [f'the config is\npassword: "{value}"\nuser: bob']
+        texts += [f"the config is\n{name}: {marker}\n  {value}\nuser: bob"
+                  for name, marker in cases]
+        for i, text in enumerate(texts):
+            with self.subTest(hook="capture", text=text):
+                self.assertNotIn(value, self._captured(text))
+            with self.subTest(hook="recall", text=text):
+                Recorder.posts.clear()
+                self.recall(prompt=text + "\nwhy does the login fail",
+                            session=f"yaml{i}")
+                self.assertNotIn(value, self.searches()[0]["query"])
+
+    def test_capture_redacts_every_yaml_block_shape(self):
+        # Exact output: only the first line of the block value is replaced.
+        value = "value" + "abc123"
+        cases = [
+            ("password: |\n  correct horse " + "battery\nuser: bob",
+             "password: |\n  [REDACTED]\nuser: bob"),
+            ('DB_PASS: |-\n  my "dog", ate; it}\nuser: bob',
+             "DB_PASS: |-\n  [REDACTED]\nuser: bob"),
+            # A typed backslash-n is part of a plain-text value.
+            ("password: |\n  C:\\new\\run stuff", "password: |\n  [REDACTED]"),
+            (f'"api_key": |\n  {value}', '"api_key": |\n  [REDACTED]'),
+            (f"GPG_PASSPHRASE: >\r\n    {value}\r\nuser: bob",
+             "GPG_PASSPHRASE: >\r\n    [REDACTED]\r\nuser: bob"),
+            (f"password: | # C:\\new\n  {value}\nuser: bob",
+             "password: | # C:\\new\n  [REDACTED]\nuser: bob"),
+            (f'password: | # the "db" one\n  {value}',
+             'password: | # the "db" one\n  [REDACTED]'),
+            ("password: |\n  abc123", "password: |\n  [REDACTED]"),
+            ("password: |\n  abc12", "password: |\n  abc12"),
+            ("password: |\n  first line\n  second line",
+             "password: |\n  [REDACTED]\n  second line"),
+        ]
+        for marker in ("|", ">", "|-", "|+", ">-", ">+", "|2-", "|-2",
+                       "| # the db one"):
+            cases.append((f"password: {marker}\n  {value}",
+                          f"password: {marker}\n  [REDACTED]"))
+        for blank in (1, 8):
+            gap = "\n" * (blank + 1)
+            cases.append((f"password: |{gap}  {value}",
+                          f"password: |{gap}  [REDACTED]"))
+        for name in ("token", "secret", "api_key", "private_key", "pwd",
+                     "AWS_SECRET_ACCESS_KEY", "SECRET_KEY_BASE", "GITHUB_TOKEN_RO",
+                     "PASSWORD2", "passphrase", "pass phrase", "PASS", "SMTP_PASS2"):
+            cases.append((f"{name}: |\n  {value}", f"{name}: |\n  [REDACTED]"))
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(self._captured_turn(text), expected)
+
+    def test_capture_redacts_yaml_block_values_in_nested_json(self):
+        value = "value" + "abc123"
+        for brk in ("\n", "\r\n"):
+            text = {"msg": f"password: |{brk}  {value}{brk}user: bob"}
+            for depth in range(1, 6):
+                text = json.dumps(text)
+                with self.subTest(brk=brk, depth=depth):
+                    content = self._captured("log: " + text)
+                    self.assertNotIn(value, content)
+                    self.assertIn("user: bob", content)
+        # A quote in the marker's comment, or in the value, does not end the match.
+        for line, secret in (
+            (f'password: | # the "db" one\n  {value}\nuser: bob', value),
+            ('DB_PASS: |\n  my "dog" ' + 'ate it\nuser: bob', 'my \\"dog\\" ate it'),
+            # Six characters, one of them a backslash: the minimum counts it once.
+            ('password: |\n  abc\\' + 'de\nuser: bob', 'abc\\\\de'),
+        ):
+            with self.subTest(line=line):
+                once = json.dumps({"msg": line})
+                self.assertEqual(self._captured_turn("log: " + once),
+                                 "log: " + once.replace(secret, "[REDACTED]"))
+
+    def test_capture_redacts_yaml_block_values_holding_backslashes_in_json(self):
+        # Six characters or more: each backslash counts once, also before a
+        # quote, and the line after a value that ends in one is kept.
+        bs = "\\"
+        values = [
+            "ab" + bs + '"cd',
+            "ab" + bs * 2 + '"cd',
+            "ab" + bs * 3 + "cd",
+            "ab" + bs * 2 + "cd",
+            "abcde" + bs,
+            "abcdef" + bs * 2 + '"ghi',
+        ]
+        for brk in ("\n", "\r\n"):
+            for value in values:
+                text = {"msg": f"password: |{brk}  {value}{brk}user: bob"}
+                end = brk
+                for depth in range(1, 7):
+                    text = json.dumps(text)
+                    end = json.dumps(end)[1:-1]
+                    with self.subTest(value=value, brk=brk, depth=depth):
+                        turn = self._captured_turn("log: " + text)
+                        self.assertNotIn("ab", turn)
+                        self.assertIn("[REDACTED]" + end + "user: bob", turn)
+
+    def test_yaml_block_values_from_other_json_encoders_are_redacted(self):
+        # json.dumps never writes \u0026, \u003e or \/, so these are literals:
+        # what Go, PHP and .NET encoders put around or inside the block.
+        def inner_raw(value):
+            # Inner JSON written raw, escaped again by the outer encoder, so its
+            # escapes have fewer backslashes than the line break.
+            return (r'{"log": "{\"body\": \"password: |\\n  ' + value
+                    + r'\\nuser: bob\"}"}')
+
+        value = "value" + "abc123"
+        cases = [
+            (inner_raw(r"p\u0026ssword" + "12345"), "ssword12345"),
+            (inner_raw(r"Tr0ub4dor\u003c" + "3xyz"), "3xyz"),
+            (inner_raw(r"caf\u00e9-l\u00e4" + "tte99"), "tte99"),
+            (inner_raw(r"ab\/" + value), value),
+            # The marker itself escaped.
+            (r'{"body": "password: \u003e-\n  ' + value + r'\nuser: bob"}', value),
+            (r'{"body": "password: \u003E\u002B\n  ' + value + r'\nuser: bob"}',
+             value),
+        ]
+        for i, (text, secret) in enumerate(cases):
+            with self.subTest(hook="capture", text=text):
+                content = self._captured("log: " + text)
+                self.assertNotIn(secret, content)
+                self.assertIn("user: bob", content)
+            with self.subTest(hook="recall", text=text):
+                Recorder.posts.clear()
+                self.recall(prompt="log: " + text, session=f"encoder{i}")
+                query = self.searches()[0]["query"]
+                self.assertNotIn(secret, query)
+                self.assertIn("user: bob", query)
+
+    def test_yaml_block_name_does_not_hide_the_secret_after_it(self):
+        # The outer value is itself a name and a marker: both values must go.
+        self.assertEqual(
+            self._captured_turn("password: |\n  token: |\n    realsecret" + "value"),
+            "password: |\n  [REDACTED]\n    [REDACTED]")
+
+    def test_prompt_recall_yaml_block_pattern_is_bounded(self):
+        # The synchronous recall hook has a 10 s timeout, and json.dumps(prompt)
+        # must stay under about 120 KB or the hook never reaches the search.
+        bs = "\\"
+        amp = bs + "u0026"
+        units = [
+            "password: |\n ",
+            "password: |" + " " * 60,
+            "password: |\n" + (" " * 200 + "\n") * 8,
+            "password: | #" + "a" * 250,
+            "password: | #" + (bs * 64 + "x") * 4,
+            "password: |" + bs + "n ",
+            "password: |" + bs * 31 + "n ",
+            "password: |" + (bs + "n" + " " * 200) * 9,
+            "password: |" + bs * 2 + "n  " + amp * 40,
+            "password: " + bs * 31 + "u003e" + bs * 32 + "u002b",
+            "password: |" + bs + "n  " + bs * 8 + '"',
+        ]
+        prompts = [u * (112_000 // (len(json.dumps(u)) - 2)) for u in units]
+        # One opener each, with no line end after it.
+        prompts += [
+            "password: | #" + bs * 56000,
+            "password: |" + bs * 2 + "n  " + amp * 16000,
+            "password: |" + bs + "n  " + bs * 56000,
+        ]
+        for i, prompt in enumerate(prompts):
+            with self.subTest(prompt=prompt[:40], length=len(prompt)):
+                self.assertLess(len(json.dumps(prompt)), 120_000)
+                Recorder.posts.clear()
+                start = time.monotonic()
+                self.recall(prompt=prompt, session=f"block{i}")
                 elapsed = time.monotonic() - start
                 self.assertLess(elapsed, 5, f"recall took {elapsed:.1f}s")
                 self.assertTrue(self.searches(), "the hook never reached the search")
