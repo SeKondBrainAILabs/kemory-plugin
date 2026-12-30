@@ -44,6 +44,7 @@ Hooks run on the user's `python3`, so the minimum is 3.9 (what macOS ships). `ch
 runs vermin 1.9.2 on `plugin/scripts` against 3.9, and ruff targets py39. Exempt a
 guarded newer-only import with `# novermin` on its line, as `kemory_lib.py` does for
 `tomllib`.
+The tests must run on 3.9 too (`python3 test/test_hooks.py`).
 
 `py_check.sh` lints `plugin/scripts`, `scripts` and `test` with ruff, then runs the
 hook tests under coverage.py and prints coverage per file and for the credential
