@@ -1,2 +1,0 @@
-### Fixed
-- **Passwords written as YAML block values are now redacted.** With `password: |` or `>` and the value on the next, indented line, that line was sent in clear in session digests and prompt-recall searches: change any secret you pasted that way. Only the first line of the block is redacted (see `SECURITY.md` for what else is not covered), and the Cursor plugin, which redacts through the Kemory CLI, is not covered.
